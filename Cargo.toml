@@ -1,6 +1,15 @@
 [package]
-name = "RustKlip"
+name = "rustklip"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
+glib = "0.20"
+gio = "0.20"
+ashpd = "0.10"
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+tempfile = "3"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
