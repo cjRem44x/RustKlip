@@ -62,37 +62,10 @@ pub fn make_gif(frames: &[PathBuf], output: &Path, delay_ms: u32, step: StepFn) 
     Ok(())
 }
 
-pub fn make_mp4(frames: &[PathBuf], output: &Path, framerate: u32, loop_count: u32, step: StepFn) -> Result<()> {
-    let output = ensure_ext(output, "mp4");
-    let duration = 1.0 / framerate as f64;
 
-    set_step(&step, "Writing frame list…");
-    let mut list = tempfile::NamedTempFile::new()?;
-    for _ in 0..loop_count {
-        for frame in frames {
-            writeln!(list, "file '{}'", frame.display())?;
-            writeln!(list, "duration {duration:.6}")?;
-        }
-    }
-
-    set_step(&step, "Encoding MP4…");
-    run("ffmpeg", &[
-        "-y", "-f", "concat", "-safe", "0",
-        "-i", list.path().to_str().unwrap(),
-        "-vcodec", "h264",
-        "-vf", "crop=trunc(in_w/2)*2:trunc(in_h/2)*2",
-        "-pix_fmt", "yuvj420p",
-        "-crf", "18",
-        output.to_str().unwrap(),
-    ])?;
-
-    set_step(&step, "Done");
-    Ok(())
-}
-
-pub fn make_webp(frames: &[PathBuf], output: &Path, framerate: u32, step: StepFn) -> Result<()> {
+pub fn make_webp(frames: &[PathBuf], output: &Path, delay_ms: u32, step: StepFn) -> Result<()> {
     let output = ensure_ext(output, "webp");
-    let duration = 1.0 / framerate as f64;
+    let duration = delay_ms as f64 / 1000.0;
     let list = write_concat_list(frames, duration)?;
 
     set_step(&step, "Encoding WebP…");

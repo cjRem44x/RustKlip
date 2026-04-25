@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// A snapshot of undoable state (frames, splits, cursor).
 type Snapshot = (Vec<PathBuf>, Vec<usize>, usize);
 
 struct PreviewState {
@@ -19,7 +18,6 @@ struct PreviewState {
     current_frames: Vec<PathBuf>,
     current_idx: usize,
     playing: bool,
-    /// Sorted frame indices where a new segment begins (never contains 0 or n).
     splits: Vec<usize>,
     history: Vec<Snapshot>,
     future: Vec<Snapshot>,
@@ -38,13 +36,10 @@ impl PreviewState {
         }
     }
 
-    // --- Undo / redo ---
-
     fn snapshot(&self) -> Snapshot {
         (self.current_frames.clone(), self.splits.clone(), self.current_idx)
     }
 
-    /// Call before any mutation so the change is undoable.
     fn push_history(&mut self) {
         let snap = self.snapshot();
         self.history.push(snap);
@@ -67,8 +62,6 @@ impl PreviewState {
             true
         } else { false }
     }
-
-    // --- Frame operations (all push history before mutating) ---
 
     fn reset(&mut self) {
         self.push_history();
@@ -122,13 +115,11 @@ impl PreviewState {
         self.splits.clear();
     }
 
-    /// Append a reversed copy of `current_frames` to itself — makes a seamless ping-pong loop.
     fn append_reverse(&mut self) {
         if self.current_frames.is_empty() { return; }
         self.push_history();
         let rev: Vec<PathBuf> = self.current_frames.iter().rev().cloned().collect();
         self.current_frames.extend(rev);
-        // splits are in the first half and remain valid; nothing to adjust
     }
 
     fn step(&mut self, delta: isize) {
@@ -136,8 +127,6 @@ impl PreviewState {
         if n == 0 { return; }
         self.current_idx = ((self.current_idx as isize + delta).rem_euclid(n)) as usize;
     }
-
-    // --- Split / segment operations ---
 
     fn add_split(&mut self) {
         let idx = self.current_idx;
@@ -154,13 +143,11 @@ impl PreviewState {
         self.splits.clear();
     }
 
-    /// Jump to the start of the next segment (wraps to segment 0 if already in the last).
     fn next_segment(&mut self) {
         let next = self.splits.iter().find(|&&s| s > self.current_idx).copied();
         self.current_idx = next.unwrap_or(0);
     }
 
-    /// (start_inclusive, end_exclusive) of the segment that contains current_idx.
     fn current_segment_range(&self) -> (usize, usize) {
         let n = self.current_frames.len();
         let idx = self.current_idx;
@@ -181,7 +168,6 @@ impl PreviewState {
         self.current_idx = start.min(self.current_frames.len().saturating_sub(1));
     }
 
-    /// Returns (start, end_exclusive) for every segment, in order.
     fn segments(&self) -> Vec<(usize, usize)> {
         let n = self.current_frames.len();
         let mut out = Vec::new();
@@ -195,8 +181,6 @@ impl PreviewState {
     }
 }
 
-/// Open a preview window for `dir`.
-/// `recording_fps` is used to set the default GIF delay (1000/fps ms).
 pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     let mut frames: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|_| panic!("cannot read dir {}", dir.display()))
@@ -224,7 +208,6 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
     let root = GtkBox::new(Orientation::Vertical, 0);
 
-    // --- Widgets that show_frame needs (created before the closure) ---
     let scroll = ScrolledWindow::builder()
         .vexpand(true)
         .hexpand(true)
@@ -241,7 +224,6 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     scrubber.set_margin_start(8);
     scrubber.set_margin_end(8);
 
-    // Segment colour strip — a thin DrawingArea just below the scrubber.
     let seg_strip = gtk::DrawingArea::new();
     seg_strip.set_content_height(10);
     seg_strip.set_hexpand(true);
@@ -253,11 +235,11 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     meta_label.set_halign(gtk::Align::Start);
     meta_label.set_margin_start(8);
     meta_label.set_margin_bottom(4);
+    meta_label.add_css_class("meta-info");
 
     let frame_label = Label::new(Some(&format!("1 / {total}")));
     let scrubber_updating = Rc::new(Cell::new(false));
 
-    // --- show_frame: defined early so the splicer can also use it ---
     let show_frame = {
         let state = state.clone();
         let picture = picture.clone();
@@ -287,31 +269,53 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                     picture.set_filename(Some(path));
                 }
             }
-            seg_strip.queue_draw(); // update highlighted segment
+            seg_strip.queue_draw();
         }
     };
 
     let refresh_meta = {
         let state = state.clone();
         let meta_label = meta_label.clone();
+        let fps = recording_fps.max(1);
         move || {
-            let frames: Vec<PathBuf> = state.lock().unwrap().current_frames.clone();
+            let (frames, n_splits) = {
+                let st = state.lock().unwrap();
+                (st.current_frames.clone(), st.splits.len())
+            };
             let n = frames.len();
             let meta_label = meta_label.clone();
             glib::spawn_future_local(async move {
-                let size: u64 = tokio::task::spawn_blocking(move || {
-                    frames.iter()
+                let (size, dims) = tokio::task::spawn_blocking(move || {
+                    let size: u64 = frames.iter()
                         .filter_map(|p| std::fs::metadata(p).ok())
                         .map(|m| m.len())
-                        .sum::<u64>()
-                }).await.unwrap_or(0);
-                let dur = n as f64 / 30.0;
-                meta_label.set_text(&format!("{n} frames  •  {dur:.1}s  •  {}", human_size(size)));
+                        .sum();
+                    let dims = frames.first()
+                        .and_then(|p| image::image_dimensions(p).ok());
+                    (size, dims)
+                }).await.unwrap_or((0, None));
+
+                let dur = n as f64 / fps as f64;
+                let n_segs = n_splits + 1;
+
+                let dim_part = dims
+                    .map(|(w, h)| format!("  •  {w}×{h}"))
+                    .unwrap_or_default();
+                let seg_part = if n_splits > 0 {
+                    format!("  •  {n_segs} segs")
+                } else {
+                    String::new()
+                };
+
+                meta_label.set_text(&format!(
+                    "{n} frames{dim_part}  •  {dur:.2}s @ {fps}fps  •  {}{}",
+                    human_size(size),
+                    seg_part,
+                ));
             });
         }
     };
 
-    // --- Segment strip draw function ---
     {
         let state = state.clone();
         seg_strip.set_draw_func(move |_, cr, width, height| {
@@ -329,15 +333,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 let x  = (start as f64 / n as f64) * w;
                 let sw = ((end - start) as f64 / n as f64) * w;
                 if start == cur_start && end == cur_end {
-                    cr.set_source_rgb(0.25, 0.55, 1.0); // active — bright blue
+                    cr.set_source_rgb(0.92, 0.32, 0.04); // magma orange-red
                 } else {
-                    cr.set_source_rgb(0.35, 0.35, 0.35); // inactive — dim grey
+                    cr.set_source_rgb(0.14, 0.02, 0.0);
                 }
                 cr.rectangle(x, 0.0, sw, h);
                 let _ = cr.fill();
-                // White divider at left edge of every non-first segment
                 if start > 0 {
-                    cr.set_source_rgb(1.0, 1.0, 1.0);
+                    cr.set_source_rgb(0.75, 0.22, 0.0); // magma divider
                     cr.rectangle(x, 0.0, 2.0, h);
                     let _ = cr.fill();
                 }
@@ -345,8 +348,6 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
-    // update_splits: refreshes scrubber tick marks + redraws the strip.
-    // Call after any change to state.splits.
     let update_splits = {
         let state = state.clone();
         let scrubber = scrubber.clone();
@@ -368,9 +369,15 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     playback_box.set_margin_end(8);
     playback_box.set_halign(gtk::Align::Center);
 
-    let btn_prev  = Button::with_label("◀");
-    let btn_play  = Button::with_label("▶ Play");
-    let btn_next  = Button::with_label("▶");
+    let btn_prev = Button::with_label("◀ [,]");
+    let btn_play = Button::with_label("▶ Play [Space]");
+    let btn_next = Button::with_label("[.] ▶");
+
+    // Prevent playback buttons from ever holding focus (so Space always stays routed
+    // to our Capture-phase handler and never activates a focused button).
+    for b in [&btn_prev, &btn_play, &btn_next] {
+        b.set_can_focus(false);
+    }
 
     playback_box.append(&btn_prev);
     playback_box.append(&btn_play);
@@ -384,19 +391,22 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     tools_vbox.set_margin_start(8); tools_vbox.set_margin_end(8);
 
     let tools_row1 = GtkBox::new(Orientation::Horizontal, 4);
-    let btn_trim_left     = Button::with_label("Trim left of");
-    let btn_trim_right    = Button::with_label("Trim right of");
-    let btn_delete        = Button::with_label("Delete frame");
-    let btn_halve         = Button::with_label("Halve frames");
-    let btn_append_rev    = Button::with_label("Append Reverse");
-    let btn_reset         = Button::with_label("Reset cuts");
+    let btn_trim_left  = Button::with_label("Trim left of [1]");
+    let btn_trim_right = Button::with_label("Trim right of [2]");
+    let btn_delete     = Button::with_label("Delete frame [3]");
+    let btn_halve      = Button::with_label("Halve frames [4]");
+    let btn_append_rev = Button::with_label("Append Reverse [5]");
+    let btn_reset      = Button::with_label("Reset cuts [6]");
     for b in [&btn_trim_left, &btn_trim_right, &btn_delete, &btn_halve, &btn_append_rev, &btn_reset] {
+        b.set_can_focus(false);
         tools_row1.append(b);
     }
 
     let tools_row2 = GtkBox::new(Orientation::Horizontal, 4);
-    let btn_undo = Button::with_label("Undo (Ctrl+Z)");
-    let btn_redo = Button::with_label("Redo (Ctrl+Y)");
+    let btn_undo = Button::with_label("Undo [Ctrl+Z]");
+    let btn_redo = Button::with_label("Redo [Ctrl+Y]");
+    btn_undo.set_can_focus(false);
+    btn_redo.set_can_focus(false);
     tools_row2.append(&btn_undo);
     tools_row2.append(&btn_redo);
 
@@ -410,14 +420,18 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     splice_hbox.set_margin_top(6); splice_hbox.set_margin_bottom(6);
     splice_hbox.set_margin_start(8); splice_hbox.set_margin_end(8);
 
-    let btn_split        = Button::with_label("Split here");
-    let btn_next_seg     = Button::with_label("Next segment [Tab]");
-    let btn_del_seg      = Button::with_label("Delete segment");
-    btn_del_seg.set_sensitive(false); // enabled only when ≥2 segments exist
-    let btn_clear_splits = Button::with_label("Clear splits");
+    let btn_split        = Button::with_label("Split here [T]");
+    let btn_next_seg     = Button::with_label("Next Seg [Tab]");
+    let btn_del_seg      = Button::with_label("Delete Seg [D]");
+    btn_del_seg.set_sensitive(false);
+    let btn_clear_splits = Button::with_label("Clear splits [C]");
     let seg_label        = Label::new(Some("No splits"));
     seg_label.set_hexpand(true);
     seg_label.set_halign(gtk::Align::Center);
+
+    for b in [&btn_split, &btn_next_seg, &btn_del_seg, &btn_clear_splits] {
+        b.set_can_focus(false);
+    }
 
     splice_hbox.append(&btn_split);
     splice_hbox.append(&btn_next_seg);
@@ -426,10 +440,45 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     splice_hbox.append(&seg_label);
     splicer_frame.set_child(Some(&splice_hbox));
 
+    // --- Delay Unit ---
+    let delay_unit_frame = Frame::builder().label("Delay Unit").build();
+    let delay_unit_hbox = GtkBox::new(Orientation::Horizontal, 4);
+    delay_unit_hbox.set_margin_top(6); delay_unit_hbox.set_margin_bottom(6);
+    delay_unit_hbox.set_margin_start(8); delay_unit_hbox.set_margin_end(8);
+
+    let unit_adj = Adjustment::new(10.0, 1.0, 1000.0, 1.0, 10.0, 0.0);
+    let delay_unit_spin = SpinButton::new(Some(&unit_adj), 1.0, 0);
+    let unit_dec_btn = Button::with_label("− [J]");
+    let unit_inc_btn = Button::with_label("+ [K]");
+    let unit_lbl = Label::new(Some("ms / step  (GIF: [[ ]]  WebP: [;]['])"));
+    unit_lbl.set_hexpand(true);
+    unit_dec_btn.set_can_focus(false);
+    unit_inc_btn.set_can_focus(false);
+
+    {
+        let s = delay_unit_spin.clone();
+        unit_dec_btn.connect_clicked(move |_| {
+            s.set_value((s.value() - 1.0).max(1.0));
+        });
+    }
+    {
+        let s = delay_unit_spin.clone();
+        unit_inc_btn.connect_clicked(move |_| {
+            s.set_value(s.value() + 1.0);
+        });
+    }
+
+    delay_unit_hbox.append(&unit_dec_btn);
+    delay_unit_hbox.append(&delay_unit_spin);
+    delay_unit_hbox.append(&unit_inc_btn);
+    delay_unit_hbox.append(&unit_lbl);
+    delay_unit_frame.set_child(Some(&delay_unit_hbox));
+
     // --- Export sections ---
-    let gif_section  = build_gif_export(&state, &window, recording_fps);
-    let mp4_section  = build_mp4_export(&state, &window);
-    let webp_section = build_webp_export(&state, &window);
+    let (gif_section, gif_save_btn, gif_delay_spin) =
+        build_gif_export(&state, &window, recording_fps);
+    let (webp_section, webp_save_btn, webp_delay_spin) =
+        build_webp_export(&state, &window, recording_fps);
 
     // --- Assemble layout ---
     root.append(&scroll);
@@ -439,8 +488,8 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     root.append(&playback_box);
     root.append(&tools_frame);
     root.append(&splicer_frame);
+    root.append(&delay_unit_frame);
     root.append(&gif_section);
-    root.append(&mp4_section);
     root.append(&webp_section);
 
     let overlay = gtk::Overlay::new();
@@ -466,7 +515,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
-    // ◀ / ▶ step buttons
+    // ◀ / ▶ step
     {
         let state = state.clone();
         let show_frame = show_frame.clone();
@@ -484,7 +533,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
-    // Play / Pause
+    // Play / Pause — loops back to frame 0 on last frame
     {
         let state = state.clone();
         let show_frame = show_frame.clone();
@@ -495,30 +544,35 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 if st.playing { st.playing = false; true }
                 else          { st.playing = true;  false }
             };
-            if already_playing { btn.set_label("▶ Play"); return; }
-            btn.set_label("⏸ Pause");
+            if already_playing { btn.set_label("▶ Play [Space]"); return; }
+            btn.set_label("⏸ Pause [Space]");
 
             let state = state.clone();
             let show_frame = show_frame.clone();
-            let btn = btn.clone();
+            let btn_t = btn.clone();
             glib::timeout_add_local(Duration::from_millis(33), move || {
-                let action = {
+                {
                     let mut st = state.lock().unwrap();
-                    if !st.playing { return glib::ControlFlow::Break; }
+                    if !st.playing {
+                        btn_t.set_label("▶ Play [Space]");
+                        return glib::ControlFlow::Break;
+                    }
                     let n = st.current_frames.len();
-                    if n == 0 { st.playing = false; return glib::ControlFlow::Break; }
-                    let next = st.current_idx + 1;
-                    if next >= n { st.playing = false; "stop" }
-                    else         { st.current_idx = next; "continue" }
-                };
+                    if n == 0 {
+                        st.playing = false;
+                        btn_t.set_label("▶ Play [Space]");
+                        return glib::ControlFlow::Break;
+                    }
+                    // loop back to 0 on last frame
+                    st.current_idx = (st.current_idx + 1) % n;
+                }
                 show_frame();
-                if action == "stop" { btn.set_label("▶ Play"); glib::ControlFlow::Break }
-                else                { glib::ControlFlow::Continue }
+                glib::ControlFlow::Continue
             });
         });
     }
 
-    // Frame tools — also refresh splits in case trim adjusted them
+    // Frame tools
     wire_tool_btn(&btn_trim_left,  &state, &show_frame, &refresh_meta, |s| s.trim_left());
     wire_tool_btn(&btn_trim_right, &state, &show_frame, &refresh_meta, |s| s.trim_right());
     wire_tool_btn(&btn_delete,     &state, &show_frame, &refresh_meta, |s| s.delete_current());
@@ -564,7 +618,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
-    // Splicer buttons
+    // Splicer
     {
         let state = state.clone();
         let show_frame = show_frame.clone();
@@ -579,6 +633,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     {
         let state = state.clone();
         let show_frame = show_frame.clone();
+        let refresh_meta = refresh_meta.clone();
         let u = update_splits.clone();
         let l = seg_label.clone();
         let d = btn_del_seg.clone();
@@ -587,6 +642,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             u();
             refresh_seg_label(&state, &l, &d);
             show_frame();
+            refresh_meta();
         });
     }
     {
@@ -606,6 +662,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     }
     {
         let state = state.clone();
+        let refresh_meta = refresh_meta.clone();
         let u = update_splits.clone();
         let l = seg_label.clone();
         let d = btn_del_seg.clone();
@@ -613,21 +670,49 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             state.lock().unwrap().clear_splits();
             u();
             refresh_seg_label(&state, &l, &d);
+            refresh_meta();
         });
     }
 
-    // Keyboard shortcuts
+    // =================== KEYBOARD SHORTCUTS ===================
+    // Capture phase: window sees every key before any focused child widget.
+    // This guarantees Space always hits play/pause regardless of button focus.
     {
-        let state = state.clone();
+        let state      = state.clone();
         let show_frame = show_frame.clone();
-        let btn_play = btn_play.clone();
+
+        let btn_play_kh      = btn_play.clone();
+        // prev/next use state+show_frame directly, no separate clone needed
+        let btn_trim_left_kh = btn_trim_left.clone();
+        let btn_trim_right_kh= btn_trim_right.clone();
+        let btn_delete_kh    = btn_delete.clone();
+        let btn_halve_kh     = btn_halve.clone();
+        let btn_append_kh    = btn_append_rev.clone();
+        let btn_reset_kh     = btn_reset.clone();
+        let btn_undo_kh      = btn_undo.clone();
+        let btn_redo_kh      = btn_redo.clone();
+        let btn_split_kh     = btn_split.clone();
+        let btn_next_seg_kh  = btn_next_seg.clone();
+        let btn_del_seg_kh   = btn_del_seg.clone();
+        let btn_clr_kh       = btn_clear_splits.clone();
+        let gif_save_kh      = gif_save_btn.clone();
+        let gif_delay_kh     = gif_delay_spin.clone();
+        let webp_save_kh     = webp_save_btn.clone();
+        let webp_delay_kh    = webp_delay_spin.clone();
+        let delay_unit_kh    = delay_unit_spin.clone();
+
         let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             use gtk::gdk::{Key, ModifierType};
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+
             match key {
-                Key::z if ctrl => { btn_undo.emit_clicked(); glib::Propagation::Stop }
-                Key::y if ctrl => { btn_redo.emit_clicked(); glib::Propagation::Stop }
+                // ── Playback ──────────────────────────────────────────
+                Key::space => {
+                    btn_play_kh.emit_clicked();
+                    glib::Propagation::Stop
+                }
                 Key::comma | Key::Left if !ctrl => {
                     state.lock().unwrap().step(-1);
                     show_frame();
@@ -638,14 +723,63 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                     show_frame();
                     glib::Propagation::Stop
                 }
-                Key::space => {
-                    btn_play.emit_clicked();
+
+                // ── Frame tools ───────────────────────────────────────
+                Key::_1 if !ctrl => { btn_trim_left_kh.emit_clicked();  glib::Propagation::Stop }
+                Key::_2 if !ctrl => { btn_trim_right_kh.emit_clicked(); glib::Propagation::Stop }
+                Key::_3 if !ctrl => { btn_delete_kh.emit_clicked();     glib::Propagation::Stop }
+                Key::_4 if !ctrl => { btn_halve_kh.emit_clicked();      glib::Propagation::Stop }
+                Key::_5 if !ctrl => { btn_append_kh.emit_clicked();     glib::Propagation::Stop }
+                Key::_6 if !ctrl => { btn_reset_kh.emit_clicked();      glib::Propagation::Stop }
+
+                // ── Undo / Redo ───────────────────────────────────────
+                Key::z if ctrl => { btn_undo_kh.emit_clicked(); glib::Propagation::Stop }
+                Key::y if ctrl => { btn_redo_kh.emit_clicked(); glib::Propagation::Stop }
+
+                // ── Splicer ───────────────────────────────────────────
+                Key::t | Key::T if !ctrl => { btn_split_kh.emit_clicked();    glib::Propagation::Stop }
+                Key::Tab                 => { btn_next_seg_kh.emit_clicked(); glib::Propagation::Stop }
+                Key::d | Key::D if !ctrl => { btn_del_seg_kh.emit_clicked();  glib::Propagation::Stop }
+                Key::c | Key::C if !ctrl => { btn_clr_kh.emit_clicked();      glib::Propagation::Stop }
+
+                // ── Export ────────────────────────────────────────────
+                Key::p | Key::P if !ctrl => { gif_save_kh.emit_clicked();  glib::Propagation::Stop }
+                Key::l | Key::L if !ctrl => { webp_save_kh.emit_clicked(); glib::Propagation::Stop }
+
+                // GIF delay  [  /  ]  — step by Delay Unit
+                Key::bracketleft if !ctrl => {
+                    let unit = delay_unit_kh.value();
+                    gif_delay_kh.set_value((gif_delay_kh.value() - unit).max(16.0));
                     glib::Propagation::Stop
                 }
-                Key::Tab => {
-                    btn_next_seg.emit_clicked();
+                Key::bracketright if !ctrl => {
+                    let unit = delay_unit_kh.value();
+                    gif_delay_kh.set_value(gif_delay_kh.value() + unit);
                     glib::Propagation::Stop
                 }
+
+                // WebP delay  ;  /  '  — step by Delay Unit
+                Key::semicolon if !ctrl => {
+                    let unit = delay_unit_kh.value();
+                    webp_delay_kh.set_value((webp_delay_kh.value() - unit).max(16.0));
+                    glib::Propagation::Stop
+                }
+                Key::apostrophe if !ctrl => {
+                    let unit = delay_unit_kh.value();
+                    webp_delay_kh.set_value(webp_delay_kh.value() + unit);
+                    glib::Propagation::Stop
+                }
+
+                // Delay Unit  J / K
+                Key::j | Key::J if !ctrl => {
+                    delay_unit_kh.set_value((delay_unit_kh.value() - 1.0).max(1.0));
+                    glib::Propagation::Stop
+                }
+                Key::k | Key::K if !ctrl => {
+                    delay_unit_kh.set_value(delay_unit_kh.value() + 1.0);
+                    glib::Propagation::Stop
+                }
+
                 _ => glib::Propagation::Proceed,
             }
         });
@@ -658,7 +792,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     update_splits();
     refresh_seg_label(&state, &seg_label, &btn_del_seg);
 
-    // Preload all frames as GPU textures in the background
+    // Preload all frames as GPU textures
     {
         let all_frames: Vec<PathBuf> = state.lock().unwrap().loaded_frames.clone();
         let cache = texture_cache.clone();
@@ -687,13 +821,23 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
-    // Proper temp-dir cleanup: GTK4 hides windows on close rather than
-    // destroying them, so connect_destroy doesn't fire during normal use.
+    // Close: explicitly free textures and frame data so memory is released
+    // immediately instead of waiting for GC.
     let keep_cell = Rc::new(RefCell::new(Some(_keep_alive)));
-    window.connect_close_request(move |_win| {
-        keep_cell.borrow_mut().take();
-        glib::Propagation::Proceed
-    });
+    {
+        let texture_cache = texture_cache.clone();
+        let state = state.clone();
+        window.connect_close_request(move |_win| {
+            keep_cell.borrow_mut().take();
+            texture_cache.borrow_mut().clear();
+            let mut st = state.lock().unwrap();
+            st.current_frames.clear();
+            st.loaded_frames.clear();
+            st.history.clear();
+            st.future.clear();
+            glib::Propagation::Proceed
+        });
+    }
 
     window.present();
 }
@@ -704,21 +848,22 @@ fn build_gif_export(
     state: &Arc<Mutex<PreviewState>>,
     parent: &Window,
     recording_fps: u32,
-) -> Frame {
+) -> (Frame, Button, SpinButton) {
     let export_frame = Frame::builder().label("Encode GIF").build();
     let vbox = GtkBox::new(Orientation::Vertical, 4);
     vbox.set_margin_top(8); vbox.set_margin_bottom(8);
     vbox.set_margin_start(8); vbox.set_margin_end(8);
 
     let hbox = GtkBox::new(Orientation::Horizontal, 4);
-    let save_btn = Button::with_label("Save GIF…");
+    let save_btn = Button::with_label("Save GIF [P]");
+    save_btn.set_can_focus(false);
 
     let delay_vbox = GtkBox::new(Orientation::Vertical, 2);
     let default_ms = (1000 / recording_fps.max(1)) as f64;
     let delay_adj = Adjustment::new(default_ms, 16.0, 5000.0, 1.0, 10.0, 0.0);
     let delay_spin = SpinButton::new(Some(&delay_adj), 1.0, 0);
     delay_vbox.append(&delay_spin);
-    delay_vbox.append(&Label::new(Some("Delay (ms)")));
+    delay_vbox.append(&Label::new(Some("GIF Delay ms [[ ]]")));
 
     hbox.append(&save_btn);
     hbox.append(&delay_vbox);
@@ -737,9 +882,10 @@ fn build_gif_export(
 
     let state = state.clone();
     let parent = parent.clone();
+    let delay_spin_c = delay_spin.clone();
     save_btn.connect_clicked(move |btn| {
         let frames = current_frames(&state);
-        let delay_ms = delay_spin.value() as u32;
+        let delay_ms = delay_spin_c.value() as u32;
         let btn = btn.clone();
         let pr = progress_row.clone();
         let pb = progress_bar.clone();
@@ -784,111 +930,33 @@ fn build_gif_export(
             }
         });
     });
-    export_frame
+
+    (export_frame, save_btn, delay_spin)
 }
 
-fn build_mp4_export(state: &Arc<Mutex<PreviewState>>, parent: &Window) -> Frame {
-    let export_frame = Frame::builder().label("Encode video").build();
-    let vbox = GtkBox::new(Orientation::Vertical, 4);
-    vbox.set_margin_top(8); vbox.set_margin_bottom(8);
-    vbox.set_margin_start(8); vbox.set_margin_end(8);
-
-    let hbox = GtkBox::new(Orientation::Horizontal, 4);
-    let save_btn = Button::with_label("Save MP4…");
-
-    let fps_vbox = GtkBox::new(Orientation::Vertical, 2);
-    let fps_adj = Adjustment::new(30.0, 1.0, 120.0, 1.0, 1.0, 0.0);
-    let fps_spin = SpinButton::new(Some(&fps_adj), 1.0, 0);
-    fps_vbox.append(&fps_spin);
-    fps_vbox.append(&Label::new(Some("Framerate")));
-
-    let loop_vbox = GtkBox::new(Orientation::Vertical, 2);
-    let loop_adj = Adjustment::new(1.0, 1.0, 100.0, 1.0, 1.0, 0.0);
-    let loop_spin = SpinButton::new(Some(&loop_adj), 1.0, 0);
-    loop_vbox.append(&loop_spin);
-    loop_vbox.append(&Label::new(Some("Loop")));
-
-    hbox.append(&save_btn);
-    hbox.append(&fps_vbox);
-    hbox.append(&loop_vbox);
-
-    let progress_row = GtkBox::new(Orientation::Horizontal, 4);
-    let progress_bar = ProgressBar::new();
-    progress_bar.set_hexpand(true);
-    let step_label = Label::new(Some(""));
-    progress_row.append(&progress_bar);
-    progress_row.append(&step_label);
-    progress_row.set_visible(false);
-
-    vbox.append(&hbox);
-    vbox.append(&progress_row);
-    export_frame.set_child(Some(&vbox));
-
-    let state = state.clone();
-    let parent = parent.clone();
-    save_btn.connect_clicked(move |btn| {
-        let frames = current_frames(&state);
-        let framerate = fps_spin.value() as u32;
-        let loop_count = loop_spin.value() as u32;
-        let btn = btn.clone();
-        let pr = progress_row.clone(); let pb = progress_bar.clone(); let sl = step_label.clone();
-        let dialog = FileDialog::new();
-        dialog.save(Some(&parent), gio::Cancellable::NONE, move |result: Result<gio::File, glib::Error>| {
-            if let Ok(file) = result {
-                if let Some(path) = file.path() {
-                    btn.set_sensitive(false);
-                    pr.set_visible(true);
-                    let step: Arc<Mutex<String>> = Arc::new(Mutex::new("Starting…".to_string()));
-                    let done = Rc::new(Cell::new(false));
-                    let step_t = step.clone(); let pb_t = pb.clone();
-                    let sl_t = sl.clone();     let done_t = done.clone();
-                    glib::timeout_add_local(Duration::from_millis(100), move || {
-                        sl_t.set_text(&step_t.lock().unwrap().clone());
-                        pb_t.pulse();
-                        if done_t.get() { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
-                    });
-                    let btn2 = btn.clone(); let sl2 = sl.clone(); let pr2 = pr.clone();
-                    let step_enc = step.clone();
-                    glib::spawn_future_local(async move {
-                        let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_mp4(&frames, &path, framerate, loop_count, step_enc)
-                        }).await;
-                        done.set(true);
-                        match res {
-                            Ok(Ok(())) => sl2.set_text("Done"),
-                            Ok(Err(e)) => { eprintln!("MP4 export failed: {e:?}"); sl2.set_text(&format!("Error: {e}")); }
-                            Err(e)     => { eprintln!("Export panicked: {e:?}");   sl2.set_text("Error"); }
-                        }
-                        let pr3 = pr2.clone();
-                        glib::timeout_add_local(Duration::from_secs(3), move || {
-                            pr3.set_visible(false); glib::ControlFlow::Break
-                        });
-                        btn2.set_sensitive(true);
-                    });
-                }
-            }
-        });
-    });
-    export_frame
-}
-
-fn build_webp_export(state: &Arc<Mutex<PreviewState>>, parent: &Window) -> Frame {
+fn build_webp_export(
+    state: &Arc<Mutex<PreviewState>>,
+    parent: &Window,
+    recording_fps: u32,
+) -> (Frame, Button, SpinButton) {
     let export_frame = Frame::builder().label("Encode WebP").build();
     let vbox = GtkBox::new(Orientation::Vertical, 4);
     vbox.set_margin_top(8); vbox.set_margin_bottom(8);
     vbox.set_margin_start(8); vbox.set_margin_end(8);
 
     let hbox = GtkBox::new(Orientation::Horizontal, 4);
-    let save_btn = Button::with_label("Save WebP…");
+    let save_btn = Button::with_label("Save WebP [L]");
+    save_btn.set_can_focus(false);
 
-    let fps_vbox = GtkBox::new(Orientation::Vertical, 2);
-    let fps_adj = Adjustment::new(30.0, 1.0, 120.0, 1.0, 1.0, 0.0);
-    let fps_spin = SpinButton::new(Some(&fps_adj), 1.0, 0);
-    fps_vbox.append(&fps_spin);
-    fps_vbox.append(&Label::new(Some("Framerate")));
+    let delay_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let default_ms = (1000 / recording_fps.max(1)) as f64;
+    let delay_adj = Adjustment::new(default_ms, 16.0, 5000.0, 1.0, 10.0, 0.0);
+    let delay_spin = SpinButton::new(Some(&delay_adj), 1.0, 0);
+    delay_vbox.append(&delay_spin);
+    delay_vbox.append(&Label::new(Some("WebP Delay ms [;][']")));
 
     hbox.append(&save_btn);
-    hbox.append(&fps_vbox);
+    hbox.append(&delay_vbox);
 
     let progress_row = GtkBox::new(Orientation::Horizontal, 4);
     let progress_bar = ProgressBar::new();
@@ -904,9 +972,10 @@ fn build_webp_export(state: &Arc<Mutex<PreviewState>>, parent: &Window) -> Frame
 
     let state = state.clone();
     let parent = parent.clone();
+    let delay_spin_c = delay_spin.clone();
     save_btn.connect_clicked(move |btn| {
         let frames = current_frames(&state);
-        let framerate = fps_spin.value() as u32;
+        let delay_ms = delay_spin_c.value() as u32;
         let btn = btn.clone();
         let pr = progress_row.clone(); let pb = progress_bar.clone(); let sl = step_label.clone();
         let dialog = FileDialog::new();
@@ -928,7 +997,7 @@ fn build_webp_export(state: &Arc<Mutex<PreviewState>>, parent: &Window) -> Frame
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_webp(&frames, &path, framerate, step_enc)
+                            crate::export::make_webp(&frames, &path, delay_ms, step_enc)
                         }).await;
                         done.set(true);
                         match res {
@@ -946,7 +1015,8 @@ fn build_webp_export(state: &Arc<Mutex<PreviewState>>, parent: &Window) -> Frame
             }
         });
     });
-    export_frame
+
+    (export_frame, save_btn, delay_spin)
 }
 
 // =================== HELPERS ===================

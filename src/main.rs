@@ -8,120 +8,115 @@ use gtk::Application;
 const APP_ID: &str = "com.rustklip.app";
 
 const THEME_CSS: &str = r#"
-/* ── base: every widget defaults to dark red text ────────────────── */
 * {
     color: #cc1a1a;
     font-family: monospace;
 }
 
-/* ── window / root ───────────────────────────────────────────────── */
 window, decoration {
     background: #000000;
 }
 
-/* ── containers — fully transparent so fire bleeds through ──────── */
 box, overlay, grid, stack,
 scrolledwindow, viewport,
 picture, drawingarea {
     background: transparent;
 }
 
-/* ── panels (Frame widgets) ──────────────────────────────────────── */
 frame {
-    background: rgba(3, 0, 0, 0.86);
-    border: 1px solid #3a0000;
+    background: #000000;
+    border: 1px solid #280000;
     border-radius: 2px;
     padding: 2px;
     margin: 2px;
 }
-/* frame title label sits in the border */
 frame > label {
-    color: #880000;
+    color: #7a0000;
     font-weight: bold;
     font-size: 0.85em;
     letter-spacing: 1px;
-    background: rgba(3, 0, 0, 0.86);
+    background: #000000;
     padding: 0 6px;
 }
 
-/* ── plain labels ────────────────────────────────────────────────── */
 label {
     color: #cc1a1a;
 }
 
-/* ── buttons ─────────────────────────────────────────────────────── */
+label.meta-info {
+    background: #000000;
+    padding: 2px 8px;
+    border-radius: 1px;
+}
+
 button {
-    background: rgba(8, 0, 0, 0.92);
+    background: #040000;
     color: #cc1a1a;
-    border: 1px solid #3a0000;
+    border: 1px solid #300000;
     border-radius: 2px;
     padding: 4px 10px;
-    box-shadow: inset 0 0 6px rgba(120, 0, 0, 0.25);
+    box-shadow: inset 0 0 5px rgba(100, 0, 0, 0.18);
     transition: none;
     outline: none;
 }
 button:hover {
-    background: rgba(30, 0, 0, 0.95);
+    background: #140000;
     color: #ee2222;
-    border-color: #660000;
-    box-shadow: inset 0 0 8px rgba(160, 0, 0, 0.35),
-                0 0 6px rgba(180, 0, 0, 0.25);
+    border-color: #5a0000;
+    box-shadow: inset 0 0 8px rgba(160, 0, 0, 0.30),
+                0 0 5px rgba(160, 0, 0, 0.20);
 }
 button:active {
-    background: rgba(55, 0, 0, 0.98);
+    background: #2a0000;
     color: #ff3333;
-    border-color: #880000;
-    box-shadow: inset 0 0 10px rgba(200, 0, 0, 0.5);
+    border-color: #800000;
+    box-shadow: inset 0 0 10px rgba(200, 0, 0, 0.45);
 }
 button:disabled {
-    color: #2a0000;
-    border-color: #1a0000;
-    background: rgba(4, 0, 0, 0.90);
+    color: #200000;
+    border-color: #180000;
+    background: #020000;
     box-shadow: none;
 }
-/* label inside button */
 button > label { color: inherit; }
 
-/* ── scrubber / scale ────────────────────────────────────────────── */
 scale {
     background: transparent;
     padding: 4px 0;
 }
 scale trough {
-    background: rgba(15, 0, 0, 0.85);
-    border: 1px solid #2a0000;
+    background: #030000;
+    border: 1px solid #220000;
     border-radius: 1px;
     min-height: 4px;
 }
 scale trough highlight {
-    background: #660000;
+    background: #5a0000;
     border-radius: 1px;
 }
 scale slider {
-    background: #990000;
-    border: 1px solid #cc1a1a;
+    background: #880000;
+    border: 1px solid #bb1111;
     border-radius: 2px;
     min-width: 12px;
     min-height: 12px;
-    box-shadow: 0 0 5px rgba(200, 0, 0, 0.4);
+    box-shadow: 0 0 5px rgba(180, 0, 0, 0.4);
 }
 scale slider:hover {
-    background: #bb0000;
-    border-color: #ff2222;
+    background: #aa0000;
+    border-color: #ee2222;
 }
-/* split-point tick marks */
 scale marks mark indicator {
-    background: #cc0000;
+    background: #bb0000;
     min-width: 2px;
     min-height: 8px;
     border-radius: 1px;
 }
 
-/* ── spinbutton ──────────────────────────────────────────────────── */
 spinbutton {
-    background: rgba(6, 0, 0, 0.92);
+    background: #020000;
     color: #cc1a1a;
-    border: 1px solid #3a0000;
+    border: 1px solid #280000;
     border-radius: 2px;
     caret-color: #cc1a1a;
 }
@@ -130,14 +125,14 @@ spinbutton text {
     color: #cc1a1a;
 }
 spinbutton:focus {
-    border-color: #660000;
-    box-shadow: 0 0 4px rgba(150, 0, 0, 0.3);
+    border-color: #550000;
+    box-shadow: 0 0 4px rgba(130, 0, 0, 0.28);
 }
 spinbutton button {
     background: transparent;
-    color: #660000;
+    color: #550000;
     border: none;
-    border-left: 1px solid #2a0000;
+    border-left: 1px solid #220000;
     border-radius: 0;
     padding: 0 4px;
     box-shadow: none;
@@ -145,53 +140,50 @@ spinbutton button {
     min-width: 0;
 }
 spinbutton button:hover {
-    background: rgba(30, 0, 0, 0.6);
+    background: rgba(20, 0, 0, 0.7);
     color: #cc1a1a;
 }
 spinbutton button:active {
-    background: rgba(55, 0, 0, 0.8);
+    background: rgba(45, 0, 0, 0.9);
     color: #ee2222;
 }
 
-/* ── progress bar ────────────────────────────────────────────────── */
 progressbar {
     background: transparent;
 }
 progressbar trough {
-    background: rgba(8, 0, 0, 0.85);
-    border: 1px solid #2a0000;
+    background: #040000;
+    border: 1px solid #1e0000;
     border-radius: 1px;
     min-height: 6px;
 }
 progressbar progress {
-    background: #880000;
+    background: #770000;
     border-radius: 1px;
-    box-shadow: 0 0 4px rgba(200, 0, 0, 0.5);
+    box-shadow: 0 0 4px rgba(180, 0, 0, 0.45);
 }
 
-/* ── scrollbar ───────────────────────────────────────────────────── */
 scrollbar {
     background: transparent;
 }
 scrollbar trough {
-    background: rgba(6, 0, 0, 0.60);
+    background: rgba(3, 0, 0, 0.70);
     border-radius: 3px;
 }
 scrollbar slider {
-    background: #3a0000;
+    background: #2a0000;
     border-radius: 3px;
     min-width: 5px;
     min-height: 5px;
-    border: 1px solid #550000;
+    border: 1px solid #420000;
 }
 scrollbar slider:hover {
-    background: #660000;
-    border-color: #880000;
+    background: #4e0000;
+    border-color: #700000;
 }
-scrollbar button { background: transparent; border: none; color: #3a0000; }
-scrollbar button:hover { color: #660000; }
+scrollbar button { background: transparent; border: none; color: #2a0000; }
+scrollbar button:hover { color: #550000; }
 
-/* ── scrolled-window undershoot/overshoot indicators ────────────── */
 undershoot, overshoot {
     background: transparent;
 }
