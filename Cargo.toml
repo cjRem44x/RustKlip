@@ -2,6 +2,11 @@
 name = "rustklip"
 version = "0.1.0"
 edition = "2024"
+description = "Wayland screen recorder and animated GIF/WebP exporter with a Doom-fire aesthetic"
+license = "MIT"
+repository = "https://github.com/cjRem44x/RustKlip"
+keywords = ["screen-recorder", "gif", "webp", "wayland", "gtk4"]
+categories = ["multimedia::video", "gui"]
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }

@@ -1,3 +1,8 @@
+//! Screen capture via the XDG Screencast portal (Wayland/PipeWire) and GStreamer.
+//!
+//! Flow: `start_recording` → portal picker → GStreamer H.264/MKV to a temp file →
+//! `RecordHandle::stop` (SIGINT) → `StoppedRecording::extract_frames` (ffmpeg JPEG dump).
+
 use anyhow::{Context, Result};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
 use std::path::PathBuf;
@@ -22,6 +27,8 @@ impl RecordHandle {
     pub fn stop(self) -> StoppedRecording {
         if let Ok(mut g) = self.child.lock() {
             if let Some(mut child) = g.take() {
+                // SIGINT causes gst-launch to flush and finalize the container;
+                // SIGTERM/SIGKILL leave the MKV truncated and unreadable.
                 unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT); }
                 let _ = child.wait();
             }
@@ -56,6 +63,8 @@ impl StoppedRecording {
             anyhow::Ok(())
         }).await??;
 
+        // Drop the MKV temp dir now — frames are extracted and we no longer need
+        // two full copies of the recording on disk at once.
         drop(self._video_tmp);
         Ok((frames_path, frames_tmp, framerate))
     }

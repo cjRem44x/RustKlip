@@ -1,3 +1,12 @@
+//! GIF and animated WebP export via ffmpeg.
+//!
+//! GIF uses a two-pass approach: palettegen (full-stats, 256 colours) then
+//! paletteuse with sierra2_4a dithering for near-photographic quality at
+//! a reasonable file size.  WebP is a single pass with libwebp.
+//!
+//! Both functions accept a `StepFn` shared string that is updated with progress
+//! messages so the UI can display them without blocking the GTK thread.
+
 use anyhow::Result;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -20,6 +29,8 @@ fn ensure_ext(path: &Path, ext: &str) -> PathBuf {
     }
 }
 
+// ffmpeg concat demuxer format: each entry has an explicit per-frame duration
+// so the output timing is exact regardless of the source frame-rate metadata.
 fn write_concat_list(frames: &[PathBuf], duration_secs: f64) -> Result<tempfile::NamedTempFile> {
     let mut f = tempfile::NamedTempFile::new()?;
     for frame in frames {
