@@ -1,11 +1,15 @@
 //! GIF and animated WebP export via ffmpeg.
 //!
-//! GIF uses a two-pass approach: palettegen (full-stats, 256 colours) then
-//! paletteuse with sierra2_4a dithering for near-photographic quality at
-//! a reasonable file size.  WebP is a single pass with libwebp.
+//! GIF uses the same single-pass split trick as the user's shrink_gif.sh:
+//!   fps_filter, scale → split[s0][s1] → [s0]palettegen(stats_mode=diff)[p]
+//!                                      → [s1][p]paletteuse(bayer,diff_mode=rectangle)
 //!
-//! Both functions accept a `StepFn` shared string that is updated with progress
-//! messages so the UI can display them without blocking the GTK thread.
+//! diff_mode=rectangle only re-encodes the changed bounding box each frame — the
+//! biggest single win for screen recordings with static backgrounds (50-80% smaller).
+//! bayer dithering produces repeating patterns that LZW compresses better than sierra2.
+//! fps cap drops frames before encode; scale caps resolution.
+//!
+//! WebP: single pass, libwebp quality 75 / compression level 6, optional downscale.
 
 use anyhow::Result;
 use std::io::Write;
@@ -29,8 +33,6 @@ fn ensure_ext(path: &Path, ext: &str) -> PathBuf {
     }
 }
 
-// ffmpeg concat demuxer format: each entry has an explicit per-frame duration
-// so the output timing is exact regardless of the source frame-rate metadata.
 fn write_concat_list(frames: &[PathBuf], duration_secs: f64) -> Result<tempfile::NamedTempFile> {
     let mut f = tempfile::NamedTempFile::new()?;
     for frame in frames {
@@ -40,31 +42,54 @@ fn write_concat_list(frames: &[PathBuf], duration_secs: f64) -> Result<tempfile:
     Ok(f)
 }
 
-/// High-quality GIF via ffmpeg two-pass palettegen.
-/// delay_ms: per-frame duration in milliseconds.
-pub fn make_gif(frames: &[PathBuf], output: &Path, delay_ms: u32, step: StepFn) -> Result<()> {
+/// Single-pass GIF encode matching the shrink_gif.sh pipeline.
+///
+/// `delay_ms`: per-frame display time (sets input stream fps via concat demuxer).
+/// `max_width`: cap output width; 0 = no limit. Height scales proportionally.
+/// `fps_cap`: drop frames to this rate before encode; 0 = no cap.
+///            Only applied when the input fps (derived from delay_ms) is higher —
+///            never upsamples.
+pub fn make_gif(
+    frames: &[PathBuf],
+    output: &Path,
+    delay_ms: u32,
+    max_width: u32,
+    fps_cap: u32,
+    step: StepFn,
+) -> Result<()> {
     let output = ensure_ext(output, "gif");
     let duration = delay_ms as f64 / 1000.0;
     let list = write_concat_list(frames, duration)?;
-    let list_path = list.path().to_str().unwrap().to_string();
 
-    let palette = tempfile::Builder::new().suffix(".png").tempfile()?;
-    let palette_path = palette.path().to_str().unwrap().to_string();
+    // Input fps from concat frame duration. Only add fps filter when it would drop frames.
+    let input_fps = (1000.0 / delay_ms as f64).round() as u32;
+    let fps_prefix = if fps_cap > 0 && fps_cap < input_fps {
+        format!("fps={fps_cap},")
+    } else {
+        String::new()
+    };
 
-    set_step(&step, "Generating palette…");
-    run("ffmpeg", &[
-        "-y", "-f", "concat", "-safe", "0",
-        "-i", &list_path,
-        "-vf", "palettegen=max_colors=256:stats_mode=full",
-        &palette_path,
-    ])?;
+    // \, escapes the comma inside min() from the filtergraph separator.
+    let scale_part = if max_width > 0 {
+        format!("scale=min(iw\\,{max_width}):-2:flags=lanczos,")
+    } else {
+        String::new()
+    };
+
+    // Single-pass split: one stream branch generates the palette, the other consumes it.
+    // This is identical to the fast_encode() approach in shrink_gif.sh.
+    let vf = format!(
+        "{fps_prefix}{scale_part}\
+         split[s0][s1];\
+         [s0]palettegen=max_colors=256:stats_mode=diff[p];\
+         [s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"
+    );
 
     set_step(&step, "Encoding GIF…");
     run("ffmpeg", &[
-        "-y",
-        "-f", "concat", "-safe", "0", "-i", &list_path,
-        "-i", &palette_path,
-        "-lavfi", "paletteuse=dither=sierra2_4a",
+        "-y", "-f", "concat", "-safe", "0",
+        "-i", list.path().to_str().unwrap(),
+        "-vf", &vf,
         "-loop", "0",
         output.to_str().unwrap(),
     ])?;
@@ -73,20 +98,41 @@ pub fn make_gif(frames: &[PathBuf], output: &Path, delay_ms: u32, step: StepFn) 
     Ok(())
 }
 
-
-pub fn make_webp(frames: &[PathBuf], output: &Path, delay_ms: u32, step: StepFn) -> Result<()> {
+/// Animated WebP via libwebp at quality 75, compression level 6.
+/// `max_width`: cap output width in pixels; 0 = no limit.
+pub fn make_webp(
+    frames: &[PathBuf],
+    output: &Path,
+    delay_ms: u32,
+    max_width: u32,
+    step: StepFn,
+) -> Result<()> {
     let output = ensure_ext(output, "webp");
     let duration = delay_ms as f64 / 1000.0;
     let list = write_concat_list(frames, duration)?;
+    let list_str = list.path().to_str().unwrap().to_string();
+    let out_str = output.to_str().unwrap().to_string();
+
+    let mut args: Vec<String> = vec![
+        "-y".into(), "-f".into(), "concat".into(), "-safe".into(), "0".into(),
+        "-i".into(), list_str,
+    ];
+
+    if max_width > 0 {
+        args.push("-vf".into());
+        args.push(format!("scale=min(iw\\,{max_width}):-2:flags=lanczos"));
+    }
+
+    args.extend([
+        "-c:v".into(), "libwebp".into(),
+        "-quality".into(), "75".into(),
+        "-compression_level".into(), "6".into(),
+        "-loop".into(), "0".into(),
+        out_str,
+    ]);
 
     set_step(&step, "Encoding WebP…");
-    run("ffmpeg", &[
-        "-y", "-f", "concat", "-safe", "0",
-        "-i", list.path().to_str().unwrap(),
-        "-c:v", "libwebp", "-loop", "0",
-        output.to_str().unwrap(),
-    ])?;
-
+    run("ffmpeg", &args)?;
     set_step(&step, "Done");
     Ok(())
 }

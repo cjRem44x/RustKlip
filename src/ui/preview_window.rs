@@ -308,7 +308,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 };
 
                 meta_label.set_text(&format!(
-                    "{n} frames{dim_part}  •  {dur:.2}s @ {fps}fps  •  {}{}",
+                    "{n} frames{dim_part}  •  {dur:.2}s @ {fps}fps  •  {} src{}",
                     human_size(size),
                     seg_part,
                 ));
@@ -865,8 +865,22 @@ fn build_gif_export(
     delay_vbox.append(&delay_spin);
     delay_vbox.append(&Label::new(Some("GIF Delay ms [[ ]]")));
 
+    let width_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let width_adj = Adjustment::new(640.0, 0.0, 3840.0, 8.0, 64.0, 0.0);
+    let width_spin = SpinButton::new(Some(&width_adj), 1.0, 0);
+    width_vbox.append(&width_spin);
+    width_vbox.append(&Label::new(Some("Max px wide (0=off)")));
+
+    let fps_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let fps_adj = Adjustment::new(15.0, 0.0, 60.0, 1.0, 5.0, 0.0);
+    let fps_cap_spin = SpinButton::new(Some(&fps_adj), 1.0, 0);
+    fps_vbox.append(&fps_cap_spin);
+    fps_vbox.append(&Label::new(Some("Max fps (0=off)")));
+
     hbox.append(&save_btn);
     hbox.append(&delay_vbox);
+    hbox.append(&width_vbox);
+    hbox.append(&fps_vbox);
 
     let progress_row = GtkBox::new(Orientation::Horizontal, 4);
     let progress_bar = ProgressBar::new();
@@ -883,9 +897,13 @@ fn build_gif_export(
     let state = state.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
+    let width_spin_c = width_spin.clone();
+    let fps_cap_spin_c = fps_cap_spin.clone();
     save_btn.connect_clicked(move |btn| {
         let frames = current_frames(&state);
         let delay_ms = delay_spin_c.value() as u32;
+        let max_width = width_spin_c.value() as u32;
+        let fps_cap = fps_cap_spin_c.value() as u32;
         let btn = btn.clone();
         let pr = progress_row.clone();
         let pb = progress_bar.clone();
@@ -912,7 +930,7 @@ fn build_gif_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_gif(&frames, &path, delay_ms, step_enc)
+                            crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, step_enc)
                         }).await;
                         done.set(true);
                         match res {
@@ -955,8 +973,15 @@ fn build_webp_export(
     delay_vbox.append(&delay_spin);
     delay_vbox.append(&Label::new(Some("WebP Delay ms [;][']")));
 
+    let width_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let width_adj = Adjustment::new(960.0, 0.0, 3840.0, 8.0, 64.0, 0.0);
+    let width_spin = SpinButton::new(Some(&width_adj), 1.0, 0);
+    width_vbox.append(&width_spin);
+    width_vbox.append(&Label::new(Some("Max px wide (0=off)")));
+
     hbox.append(&save_btn);
     hbox.append(&delay_vbox);
+    hbox.append(&width_vbox);
 
     let progress_row = GtkBox::new(Orientation::Horizontal, 4);
     let progress_bar = ProgressBar::new();
@@ -973,9 +998,11 @@ fn build_webp_export(
     let state = state.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
+    let width_spin_c = width_spin.clone();
     save_btn.connect_clicked(move |btn| {
         let frames = current_frames(&state);
         let delay_ms = delay_spin_c.value() as u32;
+        let max_width = width_spin_c.value() as u32;
         let btn = btn.clone();
         let pr = progress_row.clone(); let pb = progress_bar.clone(); let sl = step_label.clone();
         let dialog = FileDialog::new();
@@ -997,7 +1024,7 @@ fn build_webp_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_webp(&frames, &path, delay_ms, step_enc)
+                            crate::export::make_webp(&frames, &path, delay_ms, max_width, step_enc)
                         }).await;
                         done.set(true);
                         match res {
