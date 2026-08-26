@@ -102,6 +102,14 @@ pub fn attach(overlay: &gtk::Overlay) {
         });
     }
 
+    area.set_visible(crate::ui::theme::current_index() == crate::ui::theme::FIRE_THEME_INDEX);
+    {
+        let area = area.clone();
+        crate::ui::theme::on_change(move |idx| {
+            area.set_visible(idx == crate::ui::theme::FIRE_THEME_INDEX);
+        });
+    }
+
     overlay.set_child(Some(&area));
 
     let buf_t  = buf.clone();

@@ -361,6 +361,16 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         }
     };
 
+    // --- Theme ---
+    let theme_box = GtkBox::new(Orientation::Horizontal, 4);
+    theme_box.set_margin_top(4);
+    theme_box.set_margin_start(8);
+    theme_box.set_margin_end(8);
+    theme_box.set_halign(gtk::Align::Center);
+    let theme_btn = Button::with_label(&format!("Theme: {} [M]", crate::ui::theme::current_name()));
+    theme_btn.set_can_focus(false);
+    theme_box.append(&theme_btn);
+
     // --- Playback controls ---
     let playback_box = GtkBox::new(Orientation::Horizontal, 4);
     playback_box.set_margin_top(4);
@@ -481,6 +491,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         build_webp_export(&state, &window, recording_fps);
 
     // --- Assemble layout ---
+    root.append(&theme_box);
     root.append(&scroll);
     root.append(&scrubber);
     root.append(&seg_strip);
@@ -674,6 +685,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
+    {
+        let theme_btn_clone = theme_btn.clone();
+        theme_btn.connect_clicked(move |_| {
+            let name = crate::ui::theme::cycle();
+            theme_btn_clone.set_label(&format!("Theme: {name} [M]"));
+        });
+    }
+
     // =================== KEYBOARD SHORTCUTS ===================
     // Capture phase: window sees every key before any focused child widget.
     // This guarantees Space always hits play/pause regardless of button focus.
@@ -700,6 +719,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let webp_save_kh     = webp_save_btn.clone();
         let webp_delay_kh    = webp_delay_spin.clone();
         let delay_unit_kh    = delay_unit_spin.clone();
+        let theme_btn_kh     = theme_btn.clone();
 
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -731,6 +751,9 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 Key::_4 if !ctrl => { btn_halve_kh.emit_clicked();      glib::Propagation::Stop }
                 Key::_5 if !ctrl => { btn_append_kh.emit_clicked();     glib::Propagation::Stop }
                 Key::_6 if !ctrl => { btn_reset_kh.emit_clicked();      glib::Propagation::Stop }
+
+                // ── Theme ─────────────────────────────────────────────
+                Key::m | Key::M if !ctrl => { theme_btn_kh.emit_clicked(); glib::Propagation::Stop }
 
                 // ── Undo / Redo ───────────────────────────────────────
                 Key::z if ctrl => { btn_undo_kh.emit_clicked(); glib::Propagation::Stop }
