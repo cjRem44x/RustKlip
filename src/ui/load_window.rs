@@ -57,8 +57,21 @@ pub fn build_ui(app: &Application) {
     load_vbox.append(&load_btn);
     load_frame.set_child(Some(&load_vbox));
 
+    // --- Theme section ---
+    let theme_frame = Frame::new(None);
+    let theme_hbox = GtkBox::new(Orientation::Horizontal, 4);
+    theme_hbox.set_margin_top(8);
+    theme_hbox.set_margin_bottom(8);
+    theme_hbox.set_margin_start(8);
+    theme_hbox.set_margin_end(8);
+
+    let theme_btn = Button::with_label(&format!("Theme: {} [M]", crate::ui::theme::current_name()));
+    theme_hbox.append(&theme_btn);
+    theme_frame.set_child(Some(&theme_hbox));
+
     vbox.append(&record_frame);
     vbox.append(&load_frame);
+    vbox.append(&theme_frame);
 
     let overlay = gtk::Overlay::new();
     crate::ui::fire::attach(&overlay);
@@ -134,6 +147,29 @@ pub fn build_ui(app: &Application) {
             },
         );
     });
+
+    // --- Theme button + keybinding ---
+    let theme_btn_clone = theme_btn.clone();
+    theme_btn.connect_clicked(move |_| {
+        let name = crate::ui::theme::cycle();
+        theme_btn_clone.set_label(&format!("Theme: {name} [M]"));
+    });
+
+    {
+        let theme_btn_kh = theme_btn.clone();
+        let key_ctrl = gtk::EventControllerKey::new();
+        key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            use gtk::gdk::{Key, ModifierType};
+            if !mods.contains(ModifierType::CONTROL_MASK) && matches!(key, Key::m | Key::M) {
+                theme_btn_kh.emit_clicked();
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        window.add_controller(key_ctrl);
+    }
 
     window.present();
 }

@@ -308,7 +308,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 };
 
                 meta_label.set_text(&format!(
-                    "{n} frames{dim_part}  •  {dur:.2}s @ {fps}fps  •  {}{}",
+                    "{n} frames{dim_part}  •  {dur:.2}s @ {fps}fps  •  {} src{}",
                     human_size(size),
                     seg_part,
                 ));
@@ -360,6 +360,16 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             seg_strip.queue_draw();
         }
     };
+
+    // --- Theme ---
+    let theme_box = GtkBox::new(Orientation::Horizontal, 4);
+    theme_box.set_margin_top(4);
+    theme_box.set_margin_start(8);
+    theme_box.set_margin_end(8);
+    theme_box.set_halign(gtk::Align::Center);
+    let theme_btn = Button::with_label(&format!("Theme: {} [M]", crate::ui::theme::current_name()));
+    theme_btn.set_can_focus(false);
+    theme_box.append(&theme_btn);
 
     // --- Playback controls ---
     let playback_box = GtkBox::new(Orientation::Horizontal, 4);
@@ -481,6 +491,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         build_webp_export(&state, &window, recording_fps);
 
     // --- Assemble layout ---
+    root.append(&theme_box);
     root.append(&scroll);
     root.append(&scrubber);
     root.append(&seg_strip);
@@ -674,6 +685,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
+    {
+        let theme_btn_clone = theme_btn.clone();
+        theme_btn.connect_clicked(move |_| {
+            let name = crate::ui::theme::cycle();
+            theme_btn_clone.set_label(&format!("Theme: {name} [M]"));
+        });
+    }
+
     // =================== KEYBOARD SHORTCUTS ===================
     // Capture phase: window sees every key before any focused child widget.
     // This guarantees Space always hits play/pause regardless of button focus.
@@ -700,6 +719,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let webp_save_kh     = webp_save_btn.clone();
         let webp_delay_kh    = webp_delay_spin.clone();
         let delay_unit_kh    = delay_unit_spin.clone();
+        let theme_btn_kh     = theme_btn.clone();
 
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -731,6 +751,9 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 Key::_4 if !ctrl => { btn_halve_kh.emit_clicked();      glib::Propagation::Stop }
                 Key::_5 if !ctrl => { btn_append_kh.emit_clicked();     glib::Propagation::Stop }
                 Key::_6 if !ctrl => { btn_reset_kh.emit_clicked();      glib::Propagation::Stop }
+
+                // ── Theme ─────────────────────────────────────────────
+                Key::m | Key::M if !ctrl => { theme_btn_kh.emit_clicked(); glib::Propagation::Stop }
 
                 // ── Undo / Redo ───────────────────────────────────────
                 Key::z if ctrl => { btn_undo_kh.emit_clicked(); glib::Propagation::Stop }
@@ -865,8 +888,22 @@ fn build_gif_export(
     delay_vbox.append(&delay_spin);
     delay_vbox.append(&Label::new(Some("GIF Delay ms [[ ]]")));
 
+    let width_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let width_adj = Adjustment::new(640.0, 0.0, 3840.0, 8.0, 64.0, 0.0);
+    let width_spin = SpinButton::new(Some(&width_adj), 1.0, 0);
+    width_vbox.append(&width_spin);
+    width_vbox.append(&Label::new(Some("Max px wide (0=off)")));
+
+    let fps_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let fps_adj = Adjustment::new(15.0, 0.0, 60.0, 1.0, 5.0, 0.0);
+    let fps_cap_spin = SpinButton::new(Some(&fps_adj), 1.0, 0);
+    fps_vbox.append(&fps_cap_spin);
+    fps_vbox.append(&Label::new(Some("Max fps (0=off)")));
+
     hbox.append(&save_btn);
     hbox.append(&delay_vbox);
+    hbox.append(&width_vbox);
+    hbox.append(&fps_vbox);
 
     let progress_row = GtkBox::new(Orientation::Horizontal, 4);
     let progress_bar = ProgressBar::new();
@@ -883,9 +920,13 @@ fn build_gif_export(
     let state = state.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
+    let width_spin_c = width_spin.clone();
+    let fps_cap_spin_c = fps_cap_spin.clone();
     save_btn.connect_clicked(move |btn| {
         let frames = current_frames(&state);
         let delay_ms = delay_spin_c.value() as u32;
+        let max_width = width_spin_c.value() as u32;
+        let fps_cap = fps_cap_spin_c.value() as u32;
         let btn = btn.clone();
         let pr = progress_row.clone();
         let pb = progress_bar.clone();
@@ -912,7 +953,7 @@ fn build_gif_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_gif(&frames, &path, delay_ms, step_enc)
+                            crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, step_enc)
                         }).await;
                         done.set(true);
                         match res {
@@ -955,8 +996,15 @@ fn build_webp_export(
     delay_vbox.append(&delay_spin);
     delay_vbox.append(&Label::new(Some("WebP Delay ms [;][']")));
 
+    let width_vbox = GtkBox::new(Orientation::Vertical, 2);
+    let width_adj = Adjustment::new(960.0, 0.0, 3840.0, 8.0, 64.0, 0.0);
+    let width_spin = SpinButton::new(Some(&width_adj), 1.0, 0);
+    width_vbox.append(&width_spin);
+    width_vbox.append(&Label::new(Some("Max px wide (0=off)")));
+
     hbox.append(&save_btn);
     hbox.append(&delay_vbox);
+    hbox.append(&width_vbox);
 
     let progress_row = GtkBox::new(Orientation::Horizontal, 4);
     let progress_bar = ProgressBar::new();
@@ -973,9 +1021,11 @@ fn build_webp_export(
     let state = state.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
+    let width_spin_c = width_spin.clone();
     save_btn.connect_clicked(move |btn| {
         let frames = current_frames(&state);
         let delay_ms = delay_spin_c.value() as u32;
+        let max_width = width_spin_c.value() as u32;
         let btn = btn.clone();
         let pr = progress_row.clone(); let pb = progress_bar.clone(); let sl = step_label.clone();
         let dialog = FileDialog::new();
@@ -997,7 +1047,7 @@ fn build_webp_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_webp(&frames, &path, delay_ms, step_enc)
+                            crate::export::make_webp(&frames, &path, delay_ms, max_width, step_enc)
                         }).await;
                         done.set(true);
                         match res {
