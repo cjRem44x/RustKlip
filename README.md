@@ -1,6 +1,6 @@
 # 🔥 RustKlip
 
-A Wayland screen recorder and animated GIF/WebP exporter written in Rust.  
+RUSTKLIP! A Wayland screen recorder and animated GIF/WebP exporter written in Rust.  
 Records any monitor or window via the XDG Screencast portal, then gives you a full frame editor to trim, splice, and export — all wrapped in a Doom-fire UI.
 
 ---
