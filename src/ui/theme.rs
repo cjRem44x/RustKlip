@@ -11,7 +11,7 @@ window, decoration {
     background: #000000;
 }
 
-box, overlay, grid, stack,
+box, overlay, grid, stack, flowbox, flowboxchild,
 scrolledwindow, viewport,
 picture, drawingarea {
     background: transparent;
@@ -287,7 +287,7 @@ window, decoration {{
     background: {bg};
 }}
 
-box, overlay, grid, stack,
+box, overlay, grid, stack, flowbox, flowboxchild,
 scrolledwindow, viewport,
 picture, drawingarea {{
     background: transparent;
