@@ -2,8 +2,8 @@
 //!
 //! Long jobs (exports) add a row here so their progress is visible without
 //! scrolling down to the panel that started them. Several jobs can run at once;
-//! each gets its own row. Finished rows fade out after a few seconds, failed
-//! ones stay until dismissed.
+//! each gets its own row. While a job runs its ✕ cancels it; finished and
+//! cancelled rows clear after a few seconds, failed ones stay until dismissed.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -22,8 +22,16 @@ pub struct TaskBar {
     container: GtkBox,
 }
 
+/// How a job ended.
+pub enum Outcome {
+    Done(String),
+    Failed(String),
+    Cancelled,
+}
+
 pub struct Task {
     bar: TaskBar,
+    close: Button,
     row: GtkBox,
     progress: ProgressBar,
     status: Label,
@@ -61,7 +69,7 @@ impl TaskBar {
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let close = Button::with_label("✕");
         close.set_can_focus(false);
-        close.set_tooltip_text(Some("Hide"));
+        close.set_tooltip_text(Some("Cancel"));
         row.append(&title_lbl);
         row.append(&progress);
         row.append(&status);
@@ -73,11 +81,17 @@ impl TaskBar {
         let done = Rc::new(Cell::new(false));
         {
             let (progress, status, done) = (progress.clone(), status.clone(), done.clone());
+            let step = step.clone();
             glib::timeout_add_local(POLL, move || {
                 if done.get() {
                     return glib::ControlFlow::Break;
                 }
                 let p = step.lock().unwrap().clone();
+                if p.cancel {
+                    progress.pulse();
+                    status.set_text("Cancelling…");
+                    return glib::ControlFlow::Continue;
+                }
                 match p.fraction {
                     Some(f) => {
                         progress.set_fraction(f.clamp(0.0, 1.0));
@@ -92,11 +106,17 @@ impl TaskBar {
             });
         }
         {
-            let (bar, row) = (self.clone(), row.clone());
-            close.connect_clicked(move |_| bar.remove(&row));
+            let (bar, row, done) = (self.clone(), row.clone(), done.clone());
+            close.connect_clicked(move |_| {
+                if done.get() {
+                    bar.remove(&row);
+                } else {
+                    step.lock().unwrap().cancel = true;
+                }
+            });
         }
 
-        Task { bar: self.clone(), row, progress, status, done }
+        Task { bar: self.clone(), close, row, progress, status, done }
     }
 
     fn remove(&self, row: &GtkBox) {
@@ -108,25 +128,24 @@ impl TaskBar {
 }
 
 impl Task {
-    /// Stop polling and show the outcome. Successes clear themselves.
-    pub fn finish(self, result: Result<String, String>) {
+    /// Stop polling and show the outcome. Failures stay until dismissed.
+    pub fn finish(self, outcome: Outcome) {
         self.done.set(true);
-        self.status.set_tooltip_text(None);
-        match result {
-            Ok(msg) => {
-                self.progress.set_fraction(1.0);
-                self.status.set_text(&msg);
-                self.status.set_tooltip_text(Some(&msg));
-                self.status.add_css_class("task-ok");
-                let (bar, row) = (self.bar, self.row);
-                glib::timeout_add_local_once(LINGER, move || bar.remove(&row));
-            }
-            Err(msg) => {
-                self.progress.set_fraction(0.0);
-                self.status.set_text(&msg);
-                self.status.set_tooltip_text(Some(&msg));
-                self.status.add_css_class("task-err");
-            }
+        self.close.set_tooltip_text(Some("Hide"));
+        let (text, class, fraction, linger) = match outcome {
+            Outcome::Done(msg) => (msg, Some("task-ok"), 1.0, true),
+            Outcome::Failed(msg) => (msg, Some("task-err"), 0.0, false),
+            Outcome::Cancelled => ("Cancelled".to_string(), None, 0.0, true),
+        };
+        self.progress.set_fraction(fraction);
+        self.status.set_text(&text);
+        self.status.set_tooltip_text(Some(&text));
+        if let Some(class) = class {
+            self.status.add_css_class(class);
+        }
+        if linger {
+            let (bar, row) = (self.bar, self.row);
+            glib::timeout_add_local_once(LINGER, move || bar.remove(&row));
         }
     }
 }

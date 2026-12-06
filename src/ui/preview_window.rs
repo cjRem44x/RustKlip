@@ -1,7 +1,7 @@
 use crate::fx::{FxParams, Lut};
 use super::history::History;
 use super::overlay_panel::{self, OverlaySnap};
-use super::task_bar::TaskBar;
+use super::task_bar::{Outcome, TaskBar};
 use gtk::prelude::*;
 use gtk::{
     Adjustment, Box as GtkBox, Button, DropDown, FileDialog, Frame, Label, Orientation,
@@ -1758,10 +1758,11 @@ fn run_export(
             Ok(Ok(path)) => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let size = std::fs::metadata(&path).map(|m| human_size(m.len())).unwrap_or_default();
-                Ok(format!("Saved {name}  ({size})"))
+                Outcome::Done(format!("Saved {name}  ({size})"))
             }
-            Ok(Err(e)) => { eprintln!("{kind} export failed: {e:?}"); Err(format!("Failed: {e}")) }
-            Err(e)     => { eprintln!("{kind} export panicked: {e:?}"); Err("Failed: export crashed".into()) }
+            Ok(Err(e)) if e.is::<crate::export::Cancelled>() => Outcome::Cancelled,
+            Ok(Err(e)) => { eprintln!("{kind} export failed: {e:?}"); Outcome::Failed(format!("Failed: {e}")) }
+            Err(e)     => { eprintln!("{kind} export panicked: {e:?}"); Outcome::Failed("Failed: export crashed".into()) }
         };
         task.finish(outcome);
         btn.set_sensitive(true);
