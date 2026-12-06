@@ -10,11 +10,18 @@
 //! fps cap drops frames before encode; scale caps resolution.
 //!
 //! WebP: single pass, libwebp quality 75 / compression level 6, optional downscale.
+//!
+//! Speed: the per-frame delay is divided by the speed multiplier. When that would
+//! drop below what players honour (20 ms), frames are skipped instead.
+//!
+//! Colour FX: when the effect settings are not identity, frames are decoded,
+//! graded in-process and piped to ffmpeg as raw RGBA instead of via the concat list.
 
-use anyhow::Result;
+use crate::fx::FxParams;
+use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 pub type StepFn = Arc<Mutex<String>>;
@@ -42,6 +49,94 @@ fn write_concat_list(frames: &[PathBuf], duration_secs: f64) -> Result<tempfile:
     Ok(f)
 }
 
+/// Shortest per-frame delay we emit; browsers clamp anything faster to ~100 ms.
+const MIN_DELAY_MS: f64 = 20.0;
+
+/// Apply the speed multiplier: returns the frames to encode and their delay in ms.
+/// Frames are skipped when the sped-up delay would fall below `MIN_DELAY_MS`
+/// (or the user's own delay, if that is already lower).
+fn plan_timing(frames: &[PathBuf], delay_ms: u32, speed: f64) -> (Vec<PathBuf>, f64) {
+    let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
+    let base = delay_ms.max(1) as f64;
+    let eff = base / speed;
+    let floor = MIN_DELAY_MS.min(base);
+    if eff >= floor || frames.len() <= 1 {
+        return (frames.to_vec(), eff);
+    }
+    let k = (floor / eff).ceil() as usize;
+    (frames.iter().step_by(k).cloned().collect(), eff * k as f64)
+}
+
+/// Where ffmpeg reads frames from.
+enum Input {
+    /// Untouched source files listed in a concat demuxer file.
+    Concat(tempfile::NamedTempFile),
+    /// Graded raw RGBA frames written to ffmpeg's stdin.
+    Raw { frames: Vec<PathBuf>, width: u32, height: u32, fx: FxParams },
+}
+
+impl Input {
+    fn new(frames: Vec<PathBuf>, delay_ms: f64, fx: FxParams) -> Result<Self> {
+        if fx.is_identity() {
+            return Ok(Input::Concat(write_concat_list(&frames, delay_ms / 1000.0)?));
+        }
+        let first = frames.first().context("no frames to export")?;
+        let (width, height) = image::image_dimensions(first)
+            .with_context(|| format!("reading {}", first.display()))?;
+        Ok(Input::Raw { frames, width, height, fx })
+    }
+
+    fn args(&self, delay_ms: f64) -> Vec<String> {
+        match self {
+            Input::Concat(list) => vec![
+                "-f".into(), "concat".into(), "-safe".into(), "0".into(),
+                "-i".into(), list.path().to_string_lossy().into_owned(),
+            ],
+            Input::Raw { width, height, .. } => vec![
+                "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(),
+                "-s".into(), format!("{width}x{height}"),
+                "-framerate".into(), format!("{:.6}", 1000.0 / delay_ms),
+                "-i".into(), "-".into(),
+            ],
+        }
+    }
+
+    /// Run ffmpeg with `args` (which must include `self.args()`), feeding raw frames if needed.
+    fn run_ffmpeg(&self, args: &[String], step: &StepFn) -> Result<()> {
+        let Input::Raw { frames, width, height, fx } = self else {
+            return run("ffmpeg", args);
+        };
+        let mut child = Command::new("ffmpeg")
+            .args(args)
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("spawning ffmpeg")?;
+        let feed = (|| -> Result<()> {
+            let mut stdin = child.stdin.take().context("ffmpeg stdin")?;
+            let compiled = fx.compile();
+            let (w, h) = (*width, *height);
+            let n = frames.len();
+            for (i, path) in frames.iter().enumerate() {
+                set_step(step, &format!("Applying FX {}/{n}…", i + 1));
+                let mut img = image::open(path)
+                    .with_context(|| format!("reading {}", path.display()))?
+                    .into_rgba8();
+                if img.dimensions() != (w, h) {
+                    img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+                }
+                compiled.apply(&mut img, w as usize, h as usize, w as usize * 4);
+                stdin.write_all(&img)?;
+            }
+            Ok(())
+        })();
+        // stdin is dropped above (closing the pipe) before we wait.
+        let status = child.wait()?;
+        feed?;
+        anyhow::ensure!(status.success(), "ffmpeg exited with {status}");
+        Ok(())
+    }
+}
+
 /// Single-pass GIF encode matching the shrink_gif.sh pipeline.
 ///
 /// `delay_ms`: per-frame display time (sets input stream fps via concat demuxer).
@@ -49,20 +144,23 @@ fn write_concat_list(frames: &[PathBuf], duration_secs: f64) -> Result<tempfile:
 /// `fps_cap`: drop frames to this rate before encode; 0 = no cap.
 ///            Only applied when the input fps (derived from delay_ms) is higher —
 ///            never upsamples.
+#[allow(clippy::too_many_arguments)]
 pub fn make_gif(
     frames: &[PathBuf],
     output: &Path,
     delay_ms: u32,
     max_width: u32,
     fps_cap: u32,
+    speed: f64,
+    fx: FxParams,
     step: StepFn,
 ) -> Result<()> {
     let output = ensure_ext(output, "gif");
-    let duration = delay_ms as f64 / 1000.0;
-    let list = write_concat_list(frames, duration)?;
+    let (frames, delay) = plan_timing(frames, delay_ms, speed);
+    let input = Input::new(frames, delay, fx)?;
 
-    // Input fps from concat frame duration. Only add fps filter when it would drop frames.
-    let input_fps = (1000.0 / delay_ms as f64).round() as u32;
+    // Input fps from frame delay. Only add fps filter when it would drop frames.
+    let input_fps = (1000.0 / delay).round() as u32;
     let fps_prefix = if fps_cap > 0 && fps_cap < input_fps {
         format!("fps={fps_cap},")
     } else {
@@ -86,13 +184,14 @@ pub fn make_gif(
     );
 
     set_step(&step, "Encoding GIF…");
-    run("ffmpeg", &[
-        "-y", "-f", "concat", "-safe", "0",
-        "-i", list.path().to_str().unwrap(),
-        "-vf", &vf,
-        "-loop", "0",
-        output.to_str().unwrap(),
-    ])?;
+    let mut args: Vec<String> = vec!["-y".into()];
+    args.extend(input.args(delay));
+    args.extend([
+        "-vf".into(), vf,
+        "-loop".into(), "0".into(),
+        output.to_string_lossy().into_owned(),
+    ]);
+    input.run_ffmpeg(&args, &step)?;
 
     set_step(&step, "Done");
     Ok(())
@@ -105,18 +204,17 @@ pub fn make_webp(
     output: &Path,
     delay_ms: u32,
     max_width: u32,
+    speed: f64,
+    fx: FxParams,
     step: StepFn,
 ) -> Result<()> {
     let output = ensure_ext(output, "webp");
-    let duration = delay_ms as f64 / 1000.0;
-    let list = write_concat_list(frames, duration)?;
-    let list_str = list.path().to_str().unwrap().to_string();
-    let out_str = output.to_str().unwrap().to_string();
+    let (frames, delay) = plan_timing(frames, delay_ms, speed);
+    let input = Input::new(frames, delay, fx)?;
+    let out_str = output.to_string_lossy().into_owned();
 
-    let mut args: Vec<String> = vec![
-        "-y".into(), "-f".into(), "concat".into(), "-safe".into(), "0".into(),
-        "-i".into(), list_str,
-    ];
+    let mut args: Vec<String> = vec!["-y".into()];
+    args.extend(input.args(delay));
 
     if max_width > 0 {
         args.push("-vf".into());
@@ -132,7 +230,7 @@ pub fn make_webp(
     ]);
 
     set_step(&step, "Encoding WebP…");
-    run("ffmpeg", &args)?;
+    input.run_ffmpeg(&args, &step)?;
     set_step(&step, "Done");
     Ok(())
 }
@@ -141,4 +239,79 @@ fn run<S: AsRef<std::ffi::OsStr>>(cmd: &str, args: &[S]) -> Result<()> {
     let status = Command::new(cmd).args(args).status()?;
     anyhow::ensure!(status.success(), "{cmd} exited with {status}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frames(n: usize) -> Vec<PathBuf> {
+        (0..n).map(|i| PathBuf::from(format!("{i}.png"))).collect()
+    }
+
+    #[test]
+    fn normal_speed_keeps_everything() {
+        let (f, d) = plan_timing(&frames(10), 33, 1.0);
+        assert_eq!(f.len(), 10);
+        assert!((d - 33.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slow_down_stretches_delay() {
+        let (f, d) = plan_timing(&frames(10), 33, 0.5);
+        assert_eq!(f.len(), 10);
+        assert!((d - 66.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn fast_speed_skips_frames_below_min_delay() {
+        // 33 ms / 4 = 8.25 ms -> skip every 3rd frame -> 24.75 ms
+        let (f, d) = plan_timing(&frames(12), 33, 4.0);
+        assert_eq!(f.len(), 4);
+        assert!(d >= MIN_DELAY_MS);
+        assert!((d - 24.75).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod ffmpeg_tests {
+    use super::*;
+    use crate::fx::Lut;
+
+    fn have_ffmpeg() -> bool {
+        Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).status().is_ok()
+    }
+
+    fn write_frames(dir: &Path, n: usize) -> Vec<PathBuf> {
+        (0..n).map(|i| {
+            let img = image::RgbImage::from_fn(32, 16, |x, _| {
+                image::Rgb([(x * 8) as u8, (i * 40) as u8, 128])
+            });
+            let p = dir.join(format!("{i:03}.png"));
+            img.save(&p).unwrap();
+            p
+        }).collect()
+    }
+
+    #[test]
+    fn exports_with_fx_and_speed() {
+        if !have_ffmpeg() { eprintln!("ffmpeg not found, skipping"); return; }
+        let dir = tempfile::tempdir().unwrap();
+        let frames = write_frames(dir.path(), 6);
+        let fx = FxParams { lut: Lut::Blue, r: 20, alpha: 80, split: 2, ..Default::default() };
+        let step: StepFn = Arc::new(Mutex::new(String::new()));
+
+        let gif = dir.path().join("out.gif");
+        make_gif(&frames, &gif, 50, 0, 0, 2.0, fx, step.clone()).unwrap();
+        assert!(std::fs::metadata(&gif).unwrap().len() > 0);
+
+        let webp = dir.path().join("out.webp");
+        make_webp(&frames, &webp, 50, 16, 0.5, fx, step.clone()).unwrap();
+        assert!(std::fs::metadata(&webp).unwrap().len() > 0);
+
+        // identity FX still takes the concat path
+        let plain = dir.path().join("plain.gif");
+        make_gif(&frames, &plain, 50, 0, 0, 1.0, FxParams::default(), step).unwrap();
+        assert!(std::fs::metadata(&plain).unwrap().len() > 0);
+    }
 }
