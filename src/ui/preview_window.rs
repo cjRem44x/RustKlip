@@ -231,8 +231,8 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
     let window = Window::builder()
         .title("Preview")
-        .default_width(640)
-        .default_height(760)
+        .default_width(1000)
+        .default_height(900)
         .build();
 
     let root = GtkBox::new(Orientation::Vertical, 0);
@@ -419,12 +419,12 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     theme_box.append(&theme_btn);
 
     // --- Playback controls ---
-    let playback_box = GtkBox::new(Orientation::Horizontal, 4);
+    let playback_box = flow_row();
     playback_box.set_margin_top(4);
     playback_box.set_margin_bottom(4);
     playback_box.set_margin_start(8);
     playback_box.set_margin_end(8);
-    playback_box.set_halign(gtk::Align::Center);
+    playback_box.set_halign(gtk::Align::Fill);
 
     let btn_prev = Button::with_label("◀ [,]");
     let btn_play = Button::with_label("▶ Play [Space]");
@@ -462,7 +462,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     tools_vbox.set_margin_top(4); tools_vbox.set_margin_bottom(4);
     tools_vbox.set_margin_start(8); tools_vbox.set_margin_end(8);
 
-    let tools_row1 = GtkBox::new(Orientation::Horizontal, 4);
+    let tools_row1 = flow_row();
     let btn_trim_left  = Button::with_label("Trim left of [1]");
     let btn_trim_right = Button::with_label("Trim right of [2]");
     let btn_delete     = Button::with_label("Delete frame [3]");
@@ -474,7 +474,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         tools_row1.append(b);
     }
 
-    let tools_row2 = GtkBox::new(Orientation::Horizontal, 4);
+    let tools_row2 = flow_row();
     let btn_undo = Button::with_label("Undo [Ctrl+Z]");
     let btn_redo = Button::with_label("Redo [Ctrl+Y]");
     btn_undo.set_can_focus(false);
@@ -488,7 +488,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
     // --- Splicer section ---
     let splicer_frame = Frame::builder().label("Splicer").build();
-    let splice_hbox = GtkBox::new(Orientation::Horizontal, 4);
+    let splice_hbox = flow_row();
     splice_hbox.set_margin_top(6); splice_hbox.set_margin_bottom(6);
     splice_hbox.set_margin_start(8); splice_hbox.set_margin_end(8);
 
@@ -518,7 +518,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     fx_vbox.set_margin_top(4); fx_vbox.set_margin_bottom(4);
     fx_vbox.set_margin_start(8); fx_vbox.set_margin_end(8);
 
-    let fx_row1 = GtkBox::new(Orientation::Horizontal, 4);
+    let fx_row1 = flow_row();
     let lut_names: Vec<&str> = Lut::ALL.iter().map(|l| l.name()).collect();
     let lut_drop = DropDown::from_strings(&lut_names);
     lut_drop.set_can_focus(false);
@@ -537,7 +537,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     fx_row1.append(&btn_fx_toggle);
     fx_row1.append(&btn_fx_reset);
 
-    let fx_row2 = GtkBox::new(Orientation::Horizontal, 4);
+    let fx_row2 = flow_row();
     let (r_box, r_scale) = fx_slider("R", -255.0, 255.0, 0.0);
     let (g_box, g_scale) = fx_slider("G", -255.0, 255.0, 0.0);
     let (b_box, b_scale) = fx_slider("B", -255.0, 255.0, 0.0);
@@ -552,7 +552,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
     // --- Delay Unit ---
     let delay_unit_frame = Frame::builder().label("Delay Unit").build();
-    let delay_unit_hbox = GtkBox::new(Orientation::Horizontal, 4);
+    let delay_unit_hbox = flow_row();
     delay_unit_hbox.set_margin_top(6); delay_unit_hbox.set_margin_bottom(6);
     delay_unit_hbox.set_margin_start(8); delay_unit_hbox.set_margin_end(8);
 
@@ -606,7 +606,31 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
     let overlay = gtk::Overlay::new();
     crate::ui::fire::attach(&overlay);
-    overlay.add_overlay(&root);
+    // Overlay children don't contribute to the window's size request, so without
+    // this the controls get clipped when the window is smaller than the layout.
+    // Scroll instead; rows are FlowBoxes so they wrap before needing to scroll sideways.
+    let root_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .child(&root)
+        .build();
+    // The mouse wheel always scrolls the window: otherwise scrolling past a spin
+    // button or slider would silently change its value (e.g. GIF width or delay).
+    {
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let sw = root_scroll.clone();
+        wheel.connect_scroll(move |ctl, dx, dy| {
+            let px = if ctl.unit() == gtk::gdk::ScrollUnit::Wheel { 50.0 } else { 1.0 };
+            for (adj, d) in [(sw.vadjustment(), dy), (sw.hadjustment(), dx)] {
+                let max = (adj.upper() - adj.page_size()).max(adj.lower());
+                adj.set_value((adj.value() + d * px).clamp(adj.lower(), max));
+            }
+            glib::Propagation::Stop
+        });
+        root_scroll.add_controller(wheel);
+    }
+    overlay.add_overlay(&root_scroll);
     window.set_child(Some(&overlay));
 
     // =================== SIGNAL WIRING ===================
@@ -1118,7 +1142,7 @@ fn build_gif_export(
     vbox.set_margin_top(8); vbox.set_margin_bottom(8);
     vbox.set_margin_start(8); vbox.set_margin_end(8);
 
-    let hbox = GtkBox::new(Orientation::Horizontal, 4);
+    let hbox = flow_row();
     let save_btn = Button::with_label("Save GIF [P]");
     save_btn.set_can_focus(false);
 
@@ -1226,7 +1250,7 @@ fn build_webp_export(
     vbox.set_margin_top(8); vbox.set_margin_bottom(8);
     vbox.set_margin_start(8); vbox.set_margin_end(8);
 
-    let hbox = GtkBox::new(Orientation::Horizontal, 4);
+    let hbox = flow_row();
     let save_btn = Button::with_label("Save WebP [L]");
     save_btn.set_can_focus(false);
 
@@ -1371,6 +1395,19 @@ fn speed_text(speed: f64) -> String {
     format!("{s}×")
 }
 
+/// A row of controls that wraps onto extra lines when the window is too narrow.
+fn flow_row() -> gtk::FlowBox {
+    let row = gtk::FlowBox::new();
+    row.set_selection_mode(gtk::SelectionMode::None);
+    row.set_homogeneous(false);
+    row.set_max_children_per_line(32);
+    row.set_column_spacing(4);
+    row.set_row_spacing(4);
+    row.set_can_focus(false);
+    row.set_valign(gtk::Align::Start);
+    row
+}
+
 /// Labelled horizontal slider for the Color FX panel.
 fn fx_slider(label: &str, min: f64, max: f64, value: f64) -> (GtkBox, Scale) {
     let bx = GtkBox::new(Orientation::Horizontal, 6);
@@ -1382,7 +1419,7 @@ fn fx_slider(label: &str, min: f64, max: f64, value: f64) -> (GtkBox, Scale) {
     scale.set_draw_value(true);
     scale.set_value_pos(gtk::PositionType::Right);
     scale.set_hexpand(true);
-    scale.set_width_request(90);
+    scale.set_width_request(160);
     // Keep arrow keys / Space routed to the window shortcuts.
     scale.set_can_focus(false);
     bx.append(&Label::new(Some(label)));
