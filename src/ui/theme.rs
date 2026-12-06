@@ -107,6 +107,19 @@ scale marks mark indicator {
     border-radius: 1px;
 }
 
+entry {
+    background: #020000;
+    color: #cc1a1a;
+    border: 1px solid #280000;
+    border-radius: 2px;
+    caret-color: #cc1a1a;
+    padding: 2px 6px;
+}
+entry text { background: transparent; color: #cc1a1a; }
+entry text placeholder { color: #4a0000; }
+entry text selection { background: #500000; color: #ff3333; }
+entry:focus-within { border-color: #550000; box-shadow: 0 0 4px rgba(130, 0, 0, 0.28); }
+
 spinbutton {
     background: #020000;
     color: #cc1a1a;
@@ -372,6 +385,19 @@ scale marks mark indicator {{
     min-height: 8px;
     border-radius: 1px;
 }}
+
+entry {{
+    background: {panel_bg};
+    color: {fg};
+    border: 1px solid {border};
+    border-radius: 2px;
+    caret-color: {fg};
+    padding: 2px 6px;
+}}
+entry text {{ background: transparent; color: {fg}; }}
+entry text placeholder {{ color: {dim}; }}
+entry text selection {{ background: {accent}; color: {bg}; }}
+entry:focus-within {{ border-color: {accent}; box-shadow: 0 0 4px rgba({shadow}, 0.28); }}
 
 spinbutton {{
     background: {panel_bg};
