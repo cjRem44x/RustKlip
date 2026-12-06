@@ -1,4 +1,5 @@
 use crate::fx::{FxParams, Lut};
+use super::overlay_panel;
 use gtk::prelude::*;
 use gtk::{
     Adjustment, Box as GtkBox, Button, DropDown, FileDialog, Frame, Label, Orientation,
@@ -272,8 +273,8 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     picture.set_can_shrink(true);
     picture.set_content_fit(gtk::ContentFit::Contain);
     // Crop selection is drawn (and dragged) on a layer above the picture.
+    // Also draws text/sticker overlays and handles dragging them.
     let crop_area = gtk::DrawingArea::new();
-    crop_area.set_can_target(false);
     let pic_overlay = gtk::Overlay::new();
     pic_overlay.set_child(Some(&picture));
     pic_overlay.add_overlay(&crop_area);
@@ -285,6 +286,12 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     let crop_sel: Rc<Cell<Option<[f64; 4]>>> = Rc::new(Cell::new(None));
     // Source size of the frame on screen (before crop/rotate).
     let src_dims = Rc::new(Cell::new((0u32, 0u32)));
+    // Size of the frame as displayed (after crop/rotate), which overlays are placed on.
+    let out_dims = Rc::new(Cell::new((0u32, 0u32)));
+
+    // Text & sticker overlays.
+    let overlays: overlay_panel::Shared = Rc::new(RefCell::new(Default::default()));
+    let overlay_cache = Rc::new(overlay_panel::RasterCache::default());
 
     let scrubber_adj = Adjustment::new(1.0, 1.0, total as f64 + 1.0, 1.0, 1.0, 0.0);
     let scrubber = Scale::new(Orientation::Horizontal, Some(&scrubber_adj));
@@ -320,6 +327,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let crop_mode = crop_mode.clone();
         let crop_area = crop_area.clone();
         let src_dims = src_dims.clone();
+        let out_dims = out_dims.clone();
         move || {
             let (n, idx, path, mut fx) = {
                 let st = state.lock().unwrap();
@@ -340,7 +348,9 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 let cache = texture_cache.borrow();
                 let base = cache.get(path);
                 if let Some(base) = base {
-                    src_dims.set((base.width() as u32, base.height() as u32));
+                    let (w, h) = (base.width() as u32, base.height() as u32);
+                    src_dims.set((w, h));
+                    out_dims.set(fx.output_dims(w, h));
                     crop_area.queue_draw();
                 }
                 let tex = match base {
@@ -633,6 +643,20 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     tf_row.append(&tf_label);
     transform_frame.set_child(Some(&tf_row));
 
+    // --- Text & Stickers ---
+    let overlay_ui = overlay_panel::build(
+        overlays.clone(),
+        &window,
+        {
+            let area = crop_area.clone();
+            Rc::new(move || area.queue_draw())
+        },
+        {
+            let state = state.clone();
+            Rc::new(move || state.lock().unwrap().current_idx)
+        },
+    );
+
     // --- Delay Unit ---
     let delay_unit_frame = Frame::builder().label("Delay Unit").build();
     let delay_unit_hbox = flow_row();
@@ -669,9 +693,9 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
     // --- Export sections ---
     let (gif_section, gif_save_btn, gif_delay_spin) =
-        build_gif_export(&state, &window, recording_fps);
+        build_gif_export(&state, &overlays, &window, recording_fps);
     let (webp_section, webp_save_btn, webp_delay_spin) =
-        build_webp_export(&state, &window, recording_fps);
+        build_webp_export(&state, &overlays, &window, recording_fps);
 
     // --- Assemble layout ---
     // Top pane: preview + transport, always visible.
@@ -687,6 +711,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     panels.append(&splicer_frame);
     panels.append(&fx_frame);
     panels.append(&transform_frame);
+    panels.append(&overlay_ui.frame);
     panels.append(&delay_unit_frame);
     panels.append(&gif_section);
     panels.append(&webp_section);
@@ -1054,7 +1079,6 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         move |on: bool| {
             crop_mode.set(on);
             crop_sel.set(None);
-            crop_area.set_can_target(on);
             btn_crop.set_label(if on { "Drag on image… [Esc]" } else { "Crop [X]" });
             geometry_changed();
             crop_area.queue_draw();
@@ -1065,8 +1089,15 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let crop_mode = crop_mode.clone();
         let crop_sel = crop_sel.clone();
         let src_dims = src_dims.clone();
+        let out_dims = out_dims.clone();
+        let overlays = overlays.clone();
+        let overlay_cache = overlay_cache.clone();
         crop_area.set_draw_func(move |_, cr, w, h| {
-            if !crop_mode.get() { return; }
+            if !crop_mode.get() {
+                let idx = state.lock().unwrap().current_idx;
+                overlay_panel::draw(cr, &overlays.borrow(), &overlay_cache, out_dims.get(), idx, w as f64, h as f64);
+                return;
+            }
             let (iw, ih) = src_dims.get();
             if iw == 0 || ih == 0 { return; }
             let (iw, ih) = (iw as f64, ih as f64);
@@ -1112,9 +1143,32 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             }
         };
         let drag = gtk::GestureDrag::new();
+        // Overlay being moved: (index, its x/y when the drag started).
+        let ov_drag: Rc<Cell<Option<(usize, f64, f64)>>> = Rc::new(Cell::new(None));
         {
             let (to_img, crop_sel, area) = (to_img.clone(), crop_sel.clone(), crop_area.clone());
+            let crop_mode = crop_mode.clone();
+            let (overlays, overlay_cache, out_dims) = (overlays.clone(), overlay_cache.clone(), out_dims.clone());
+            let (state, ov_drag, sync) = (state.clone(), ov_drag.clone(), overlay_ui.sync.clone());
+            let window = window.downgrade();
             drag.connect_drag_begin(move |_, x, y| {
+                // Clicking the preview leaves any text field so shortcuts work again.
+                if let Some(w) = window.upgrade() { GtkWindowExt::set_focus(&w, None::<&gtk::Widget>); }
+                if !crop_mode.get() {
+                    let idx = state.lock().unwrap().current_idx;
+                    let hit = overlay_panel::hit_test(
+                        &overlays.borrow(), &overlay_cache, out_dims.get(), idx,
+                        (area.width() as f64, area.height() as f64), (x, y),
+                    );
+                    {
+                        let mut ov = overlays.borrow_mut();
+                        ov.selected = hit;
+                        ov_drag.set(hit.map(|i| (i, ov.items[i].x, ov.items[i].y)));
+                    }
+                    sync();
+                    area.queue_draw();
+                    return;
+                }
                 let (ix, iy) = to_img(x, y);
                 crop_sel.set(Some([ix, iy, ix, iy]));
                 area.queue_draw();
@@ -1122,7 +1176,21 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         }
         {
             let (to_img, crop_sel, area) = (to_img.clone(), crop_sel.clone(), crop_area.clone());
+            let crop_mode = crop_mode.clone();
+            let (overlays, out_dims, ov_drag) = (overlays.clone(), out_dims.clone(), ov_drag.clone());
             drag.connect_drag_update(move |g, dx, dy| {
+                if !crop_mode.get() {
+                    let Some((i, x0, y0)) = ov_drag.get() else { return };
+                    let (ow, oh) = out_dims.get();
+                    let (_, _, s) = fit_rect(area.width() as f64, area.height() as f64, ow as f64, oh as f64);
+                    if s <= 0.0 { return; }
+                    if let Some(o) = overlays.borrow_mut().items.get_mut(i) {
+                        o.x = (x0 + dx / (s * ow as f64)).clamp(0.0, 1.0);
+                        o.y = (y0 + dy / (s * oh as f64)).clamp(0.0, 1.0);
+                    }
+                    area.queue_draw();
+                    return;
+                }
                 if let Some((sx, sy)) = g.start_point() {
                     let (ax, ay) = to_img(sx, sy);
                     let (bx, by) = to_img(sx + dx, sy + dy);
@@ -1135,7 +1203,13 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             let state = state.clone();
             let crop_sel = crop_sel.clone();
             let set_crop_mode = set_crop_mode.clone();
+            let crop_mode = crop_mode.clone();
+            let ov_drag = ov_drag.clone();
             drag.connect_drag_end(move |_, _, _| {
+                if !crop_mode.get() {
+                    ov_drag.set(None);
+                    return;
+                }
                 if let Some([x0, y0, x1, y1]) = crop_sel.get() {
                     let (x, y) = (x0.min(x1).round(), y0.min(y1).round());
                     let (w, h) = ((x0 - x1).abs().round(), (y0 - y1).abs().round());
@@ -1220,12 +1294,28 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let btn_flip_v_kh    = btn_flip_v.clone();
         let crop_mode_kh     = crop_mode.clone();
         let set_crop_mode_kh = set_crop_mode.clone();
+        let add_text_kh      = overlay_ui.btn_add_text.clone();
+        let ov_delete_kh     = overlay_ui.btn_delete.clone();
+        let ov_entry_kh      = overlay_ui.entry.clone();
+        let window_kh        = window.downgrade();
 
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             use gtk::gdk::{Key, ModifierType};
             let ctrl = mods.contains(ModifierType::CONTROL_MASK);
+
+            // While typing in a text field (overlay text, spin buttons) keys go to
+            // the field, not to shortcuts. Esc leaves the field.
+            let typing_in = window_kh.upgrade()
+                .filter(|w| GtkWindowExt::focus(w).is_some_and(|f| f.is::<gtk::Text>()));
+            if let Some(win) = typing_in {
+                if key == Key::Escape {
+                    GtkWindowExt::set_focus(&win, None::<&gtk::Widget>);
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
 
             match key {
                 // ── Playback ──────────────────────────────────────────
@@ -1266,6 +1356,16 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                     lut_drop_kh.set_selected(lut.index() as u32);
                     glib::Propagation::Stop
                 }
+
+                // ── Text & stickers ───────────────────────────────────
+                Key::a | Key::A if !ctrl => {
+                    // Add a caption and put the cursor in its text field to type.
+                    add_text_kh.emit_clicked();
+                    ov_entry_kh.grab_focus();
+                    ov_entry_kh.select_region(0, -1);
+                    glib::Propagation::Stop
+                }
+                Key::Delete | Key::KP_Delete => { ov_delete_kh.emit_clicked(); glib::Propagation::Stop }
 
                 // ── Transform ─────────────────────────────────────────
                 Key::x | Key::X if !ctrl => { btn_crop_kh.emit_clicked(); glib::Propagation::Stop }
@@ -1389,6 +1489,8 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             keep_cell.borrow_mut().take();
             texture_cache.borrow_mut().clear();
             fx_cache.borrow_mut().clear();
+            overlay_cache.clear();
+            overlays.borrow_mut().items.clear();
             let mut st = state.lock().unwrap();
             st.current_frames.clear();
             st.loaded_frames.clear();
@@ -1405,6 +1507,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
 fn build_gif_export(
     state: &Arc<Mutex<PreviewState>>,
+    overlays: &overlay_panel::Shared,
     parent: &Window,
     recording_fps: u32,
 ) -> (Frame, Button, SpinButton) {
@@ -1454,12 +1557,13 @@ fn build_gif_export(
     export_frame.set_child(Some(&vbox));
 
     let state = state.clone();
+    let overlays = overlays.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
     let width_spin_c = width_spin.clone();
     let fps_cap_spin_c = fps_cap_spin.clone();
     save_btn.connect_clicked(move |btn| {
-        let (frames, speed, fx) = export_inputs(&state);
+        let (frames, speed, render) = export_inputs(&state, &overlays);
         let delay_ms = delay_spin_c.value() as u32;
         let max_width = width_spin_c.value() as u32;
         let fps_cap = fps_cap_spin_c.value() as u32;
@@ -1489,7 +1593,7 @@ fn build_gif_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, speed, fx, step_enc)
+                            crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, speed, render, step_enc)
                         }).await;
                         done.set(true);
                         match res {
@@ -1513,6 +1617,7 @@ fn build_gif_export(
 
 fn build_webp_export(
     state: &Arc<Mutex<PreviewState>>,
+    overlays: &overlay_panel::Shared,
     parent: &Window,
     recording_fps: u32,
 ) -> (Frame, Button, SpinButton) {
@@ -1555,11 +1660,12 @@ fn build_webp_export(
     export_frame.set_child(Some(&vbox));
 
     let state = state.clone();
+    let overlays = overlays.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
     let width_spin_c = width_spin.clone();
     save_btn.connect_clicked(move |btn| {
-        let (frames, speed, fx) = export_inputs(&state);
+        let (frames, speed, render) = export_inputs(&state, &overlays);
         let delay_ms = delay_spin_c.value() as u32;
         let max_width = width_spin_c.value() as u32;
         let btn = btn.clone();
@@ -1583,7 +1689,7 @@ fn build_webp_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_webp(&frames, &path, delay_ms, max_width, speed, fx, step_enc)
+                            crate::export::make_webp(&frames, &path, delay_ms, max_width, speed, render, step_enc)
                         }).await;
                         done.set(true);
                         match res {
@@ -1654,10 +1760,22 @@ fn wire_tool_btn<F, R, M>(
     });
 }
 
-/// Frames, speed and effective colour FX to hand to an export job.
-fn export_inputs(state: &Arc<Mutex<PreviewState>>) -> (Vec<PathBuf>, f64, FxParams) {
-    let st = state.lock().unwrap();
-    (st.current_frames.clone(), st.speed, st.effective_fx())
+/// Frames, speed, effects and rasterised overlays to hand to an export job.
+fn export_inputs(
+    state: &Arc<Mutex<PreviewState>>,
+    overlays: &overlay_panel::Shared,
+) -> (Vec<PathBuf>, f64, crate::export::Render) {
+    let (frames, speed, fx) = {
+        let st = state.lock().unwrap();
+        (st.current_frames.clone(), st.speed, st.effective_fx())
+    };
+    let out = frames.first()
+        .and_then(|p| image::image_dimensions(p).ok())
+        .map(|(w, h)| fx.output_dims(w, h));
+    let rasters = out
+        .map(|(w, h)| overlay_panel::rasters_for_export(&overlays.borrow(), w, h))
+        .unwrap_or_default();
+    (frames, speed, crate::export::Render { fx, overlays: rasters })
 }
 
 fn speed_text(speed: f64) -> String {
@@ -1667,20 +1785,21 @@ fn speed_text(speed: f64) -> String {
 }
 
 /// A row of controls that wraps onto extra lines when the window is too narrow.
-fn flow_row() -> gtk::FlowBox {
+pub(super) fn flow_row() -> gtk::FlowBox {
     let row = gtk::FlowBox::new();
     row.set_selection_mode(gtk::SelectionMode::None);
     row.set_homogeneous(false);
     row.set_max_children_per_line(32);
     row.set_column_spacing(4);
     row.set_row_spacing(4);
-    row.set_can_focus(false);
+    // Note: no set_can_focus(false) here — in GTK4 that also blocks focus for
+    // every descendant, so text fields and spin buttons couldn't be typed into.
     row.set_valign(gtk::Align::Start);
     row
 }
 
 /// Labelled horizontal slider for the Color FX panel.
-fn fx_slider(label: &str, min: f64, max: f64, value: f64) -> (GtkBox, Scale) {
+pub(super) fn fx_slider(label: &str, min: f64, max: f64, value: f64) -> (GtkBox, Scale) {
     let bx = GtkBox::new(Orientation::Horizontal, 6);
     bx.set_hexpand(true);
     bx.set_margin_start(6);
@@ -1726,7 +1845,7 @@ fn apply_fx_texture(base: &gtk::gdk::Texture, fx: &FxParams, seed: u64) -> gtk::
 
 /// Where a `iw`×`ih` image lands inside a `aw`×`ah` widget with contain-fit:
 /// returns (x offset, y offset, scale).
-fn fit_rect(aw: f64, ah: f64, iw: f64, ih: f64) -> (f64, f64, f64) {
+pub(super) fn fit_rect(aw: f64, ah: f64, iw: f64, ih: f64) -> (f64, f64, f64) {
     if iw <= 0.0 || ih <= 0.0 { return (0.0, 0.0, 0.0); }
     let s = (aw / iw).min(ah / ih);
     ((aw - iw * s) / 2.0, (ah - ih * s) / 2.0, s)

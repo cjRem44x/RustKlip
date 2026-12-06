@@ -31,6 +31,7 @@ Records any monitor or window via the XDG Screencast portal, then gives you a fu
   - Channels: R/G/B/A shifts and RGB split (chromatic aberration)
   - Stylize: vignette, film grain, posterize, pixelate
 - 📐 **Transform** — drag-to-crop on the preview, rotate 90°, flip horizontal/vertical
+- 💬 **Text & stickers** — captions in any system font with fill/outline colour, one-click emoji stickers, and image stickers (PNG/JPEG/WebP/GIF — animated GIFs keep animating); drag them on the preview and limit each to a frame range
 - ⏩ **Speed control** — slow down or speed up playback (0.1× – 8×); the speed is applied to GIF/WebP export too
 - 🔪 **Splicer** — mark split points to create named segments; navigate, delete, or export segments independently
 - 🎨 **High-quality GIF export** — two-pass ffmpeg palettegen + `sierra2_4a` dithering, per-frame exact timing
@@ -155,6 +156,24 @@ Crop, rotate and flip are edits rather than effects, so they still apply when FX
 
 The preview stays pinned at the top; drag the divider to resize it, and scroll the panels below.
 
+#### 💬 Text & Stickers
+
+Overlays are drawn on top of the Color FX, so a LUT never tints your captions.
+
+| Key | Action |
+|-----|--------|
+| `A` | Add a caption and start typing it (`Enter` or `Esc` when done) |
+| `Del` | Delete the selected overlay |
+| — | Click an emoji button to add it as a sticker |
+| — | **Image / GIF sticker…** loads a PNG, JPEG, WebP or GIF; animated GIFs loop on top of the clip |
+| — | Click an overlay on the preview to select it, drag to move it |
+
+For the selected overlay: font (any installed font), fill and outline colour, size, opacity, outline thickness, **Bring to front**, and **Show from this frame / …until this frame / All frames** to limit when it appears.
+
+While a text or number field has focus, keys go to that field instead of shortcuts; press `Esc` (or click the preview) to get shortcuts back.
+
+Emoji use your system's colour emoji font (e.g. Noto Color Emoji).
+
 #### 🛠️ Frame tools
 
 | Key | Button | Action |
@@ -203,10 +222,12 @@ src/
 ├── capture.rs           — Portal handshake, GStreamer pipeline, ffmpeg frame extraction
 ├── export.rs            — GIF (two-pass palettegen) and WebP export via ffmpeg
 ├── fx.rs                — Effects: LUT presets, adjustments, stylize, crop/rotate/flip
+├── overlay.rs           — Text (Pango) and sticker rendering + compositing
 └── ui/
     ├── mod.rs           — Module re-exports
     ├── load_window.rs   — Launcher window: record button + folder picker
     ├── preview_window.rs — Frame editor, splicer, playback, export UI
+    ├── overlay_panel.rs — Text & Stickers panel, on-preview drawing and dragging
     └── fire.rs          — Doom-fire particle simulation (GTK DrawingArea overlay)
 ```
 

@@ -18,6 +18,7 @@
 //! graded in-process and piped to ffmpeg as raw RGBA instead of via the concat list.
 
 use crate::fx::FxParams;
+use crate::overlay::Raster;
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,20 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 pub type StepFn = Arc<Mutex<String>>;
+
+/// Everything drawn onto the frames: effects, then text/sticker overlays.
+#[derive(Default)]
+pub struct Render {
+    pub fx: FxParams,
+    /// Already rasterised for the output size.
+    pub overlays: Vec<Raster>,
+}
+
+impl Render {
+    fn is_identity(&self) -> bool {
+        self.fx.is_identity() && self.overlays.is_empty()
+    }
+}
 
 fn set_step(step: &StepFn, msg: &str) {
     *step.lock().unwrap() = msg.to_string();
@@ -52,19 +67,24 @@ fn write_concat_list(frames: &[PathBuf], duration_secs: f64) -> Result<tempfile:
 /// Shortest per-frame delay we emit; browsers clamp anything faster to ~100 ms.
 const MIN_DELAY_MS: f64 = 20.0;
 
+/// A frame to encode and its index in the editor's timeline (overlay ranges
+/// and sticker animation are keyed on that index).
+type Indexed = (usize, PathBuf);
+
 /// Apply the speed multiplier: returns the frames to encode and their delay in ms.
 /// Frames are skipped when the sped-up delay would fall below `MIN_DELAY_MS`
 /// (or the user's own delay, if that is already lower).
-fn plan_timing(frames: &[PathBuf], delay_ms: u32, speed: f64) -> (Vec<PathBuf>, f64) {
+fn plan_timing(frames: &[PathBuf], delay_ms: u32, speed: f64) -> (Vec<Indexed>, f64) {
     let speed = if speed.is_finite() && speed > 0.0 { speed } else { 1.0 };
     let base = delay_ms.max(1) as f64;
     let eff = base / speed;
     let floor = MIN_DELAY_MS.min(base);
+    let all = frames.iter().cloned().enumerate();
     if eff >= floor || frames.len() <= 1 {
-        return (frames.to_vec(), eff);
+        return (all.collect(), eff);
     }
     let k = (floor / eff).ceil() as usize;
-    (frames.iter().step_by(k).cloned().collect(), eff * k as f64)
+    (all.step_by(k).collect(), eff * k as f64)
 }
 
 /// Where ffmpeg reads frames from.
@@ -74,19 +94,20 @@ enum Input {
     /// Processed raw RGBA frames written to ffmpeg's stdin.
     /// `src` is the first frame's size (others are resized to match); `out` is
     /// the size after crop/rotate.
-    Raw { frames: Vec<PathBuf>, src: (u32, u32), out: (u32, u32), fx: FxParams },
+    Raw { frames: Vec<Indexed>, src: (u32, u32), out: (u32, u32), render: Render },
 }
 
 impl Input {
-    fn new(frames: Vec<PathBuf>, delay_ms: f64, fx: FxParams) -> Result<Self> {
-        if fx.is_identity() {
-            return Ok(Input::Concat(write_concat_list(&frames, delay_ms / 1000.0)?));
+    fn new(frames: Vec<Indexed>, delay_ms: f64, render: Render) -> Result<Self> {
+        if render.is_identity() {
+            let paths: Vec<PathBuf> = frames.into_iter().map(|(_, p)| p).collect();
+            return Ok(Input::Concat(write_concat_list(&paths, delay_ms / 1000.0)?));
         }
-        let first = frames.first().context("no frames to export")?;
+        let (_, first) = frames.first().context("no frames to export")?;
         let src = image::image_dimensions(first)
             .with_context(|| format!("reading {}", first.display()))?;
-        let out = fx.output_dims(src.0, src.1);
-        Ok(Input::Raw { frames, src, out, fx })
+        let out = render.fx.output_dims(src.0, src.1);
+        Ok(Input::Raw { frames, src, out, render })
     }
 
     fn args(&self, delay_ms: f64) -> Vec<String> {
@@ -106,7 +127,7 @@ impl Input {
 
     /// Run ffmpeg with `args` (which must include `self.args()`), feeding raw frames if needed.
     fn run_ffmpeg(&self, args: &[String], step: &StepFn) -> Result<()> {
-        let Input::Raw { frames, src, out, fx } = self else {
+        let Input::Raw { frames, src, out, render } = self else {
             return run("ffmpeg", args);
         };
         let mut child = Command::new("ffmpeg")
@@ -116,18 +137,21 @@ impl Input {
             .context("spawning ffmpeg")?;
         let feed = (|| -> Result<()> {
             let mut stdin = child.stdin.take().context("ffmpeg stdin")?;
-            let compiled = fx.compile();
+            let compiled = render.fx.compile();
             let (w, h) = *src;
             let n = frames.len();
-            for (i, path) in frames.iter().enumerate() {
-                set_step(step, &format!("Applying FX {}/{n}…", i + 1));
+            for (i, (idx, path)) in frames.iter().enumerate() {
+                set_step(step, &format!("Rendering frame {}/{n}…", i + 1));
                 let mut img = image::open(path)
                     .with_context(|| format!("reading {}", path.display()))?
                     .into_rgba8();
                 if img.dimensions() != (w, h) {
                     img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
                 }
-                let img = compiled.process(img, crate::fx::seed_for(path));
+                let mut img = compiled.process(img, crate::fx::seed_for(path));
+                for overlay in &render.overlays {
+                    overlay.composite(&mut img, *idx);
+                }
                 anyhow::ensure!(img.dimensions() == *out, "frame size changed during processing");
                 stdin.write_all(&img)?;
             }
@@ -156,12 +180,12 @@ pub fn make_gif(
     max_width: u32,
     fps_cap: u32,
     speed: f64,
-    fx: FxParams,
+    render: Render,
     step: StepFn,
 ) -> Result<()> {
     let output = ensure_ext(output, "gif");
     let (frames, delay) = plan_timing(frames, delay_ms, speed);
-    let input = Input::new(frames, delay, fx)?;
+    let input = Input::new(frames, delay, render)?;
 
     // Input fps from frame delay. Only add fps filter when it would drop frames.
     let input_fps = (1000.0 / delay).round() as u32;
@@ -209,12 +233,12 @@ pub fn make_webp(
     delay_ms: u32,
     max_width: u32,
     speed: f64,
-    fx: FxParams,
+    render: Render,
     step: StepFn,
 ) -> Result<()> {
     let output = ensure_ext(output, "webp");
     let (frames, delay) = plan_timing(frames, delay_ms, speed);
-    let input = Input::new(frames, delay, fx)?;
+    let input = Input::new(frames, delay, render)?;
     let out_str = output.to_string_lossy().into_owned();
 
     let mut args: Vec<String> = vec!["-y".into()];
@@ -310,16 +334,45 @@ mod ffmpeg_tests {
         let step: StepFn = Arc::new(Mutex::new(String::new()));
 
         let gif = dir.path().join("out.gif");
-        make_gif(&frames, &gif, 50, 0, 0, 2.0, fx, step.clone()).unwrap();
+        let render = || Render { fx, overlays: Vec::new() };
+        make_gif(&frames, &gif, 50, 0, 0, 2.0, render(), step.clone()).unwrap();
         assert!(std::fs::metadata(&gif).unwrap().len() > 0);
 
         let webp = dir.path().join("out.webp");
-        make_webp(&frames, &webp, 50, 16, 0.5, fx, step.clone()).unwrap();
+        make_webp(&frames, &webp, 50, 16, 0.5, render(), step.clone()).unwrap();
         assert!(std::fs::metadata(&webp).unwrap().len() > 0);
 
         // identity FX still takes the concat path
         let plain = dir.path().join("plain.gif");
-        make_gif(&frames, &plain, 50, 0, 0, 1.0, FxParams::default(), step).unwrap();
+        make_gif(&frames, &plain, 50, 0, 0, 1.0, Render::default(), step).unwrap();
         assert!(std::fs::metadata(&plain).unwrap().len() > 0);
+    }
+
+    #[test]
+    fn overlays_are_composited_on_their_frames_only() {
+        use image::AnimationDecoder;
+        if !have_ffmpeg() { eprintln!("ffmpeg not found, skipping"); return; }
+        let dir = tempfile::tempdir().unwrap();
+        let frames = write_frames(dir.path(), 6);
+        // Solid green 8x8 sticker in the top-left corner, shown on frames 2..=3.
+        let sticker = Raster {
+            frames: vec![image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 255, 0, 255]))],
+            x: 0, y: 0, start: 2, end: Some(3),
+        };
+        let text = crate::overlay::Overlay::text(1, "Hi").to_raster(32, 16);
+        let render = Render { fx: FxParams::default(), overlays: vec![sticker, text] };
+        let gif = dir.path().join("ov.gif");
+        let step: StepFn = Arc::new(Mutex::new(String::new()));
+        make_gif(&frames, &gif, 100, 0, 0, 1.0, render, step).unwrap();
+
+        let file = std::io::BufReader::new(std::fs::File::open(&gif).unwrap());
+        let decoded: Vec<_> = image::codecs::gif::GifDecoder::new(file).unwrap()
+            .into_frames().collect_frames().unwrap();
+        assert_eq!(decoded.len(), 6);
+        let green = |i: usize| {
+            let p = decoded[i].buffer().get_pixel(2, 2);
+            p[1] > 200 && p[0] < 60
+        };
+        assert!(!green(1) && green(2) && green(3) && !green(4));
     }
 }
