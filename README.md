@@ -22,9 +22,15 @@ Records any monitor or window via the XDG Screencast portal, then gives you a fu
   - Trim left / Trim right of current position
   - Delete individual frames
   - Halve frame count (keeps parity from current position)
-  - Append-reverse (bounce/ping-pong loop)
+  - Append-reverse (bounce/ping-pong loop) and full reverse
+  - Hold frame (duplicate the current frame)
   - Full undo/redo (up to 50 steps)
-- 🎛️ **Color FX** — non-destructive LUT presets (Blue, Cyanotype, Teal & Orange, Warm, Mono) with intensity, per-channel R/G/B/A shifts, and an RGB split (chromatic aberration); live in the preview and baked into exports
+- 🎛️ **Color FX** — non-destructive and live in the preview, baked into exports
+  - 20 LUT presets: Blue, Cyanotype, Teal & Orange, Warm, Mono, Noir, Sepia, Vintage, Faded, Bleach Bypass, Vivid, Golden Hour, Arctic, Cyberpunk, Synthwave, Matrix, Night Vision, Thermal, Infrared, Invert
+  - Adjust: brightness, contrast, saturation, hue, temperature
+  - Channels: R/G/B/A shifts and RGB split (chromatic aberration)
+  - Stylize: vignette, film grain, posterize, pixelate
+- 📐 **Transform** — drag-to-crop on the preview, rotate 90°, flip horizontal/vertical
 - ⏩ **Speed control** — slow down or speed up playback (0.1× – 8×); the speed is applied to GIF/WebP export too
 - 🔪 **Splicer** — mark split points to create named segments; navigate, delete, or export segments independently
 - 🎨 **High-quality GIF export** — two-pass ffmpeg palettegen + `sierra2_4a` dithering, per-frame exact timing
@@ -113,13 +119,41 @@ Effects are non-destructive: they are applied on top of the frames in the previe
 
 | Key | Control | Action |
 |-----|---------|--------|
-| `B` | LUT | Cycle LUT preset: None → Blue → Cyanotype → Teal & Orange → Warm → Mono |
-| `F` | FX On/Off | Bypass effects (before/after compare; bypassed effects are not exported) |
-| `V` | Reset FX | Reset all effect controls |
-| — | LUT % | LUT strength |
-| — | RGB split px | Horizontal red/blue channel offset (chromatic aberration) |
-| — | R / G / B | Add/subtract from each colour channel (−255 … 255) |
-| — | A % | Opacity — GIF gets on/off transparency, WebP keeps full alpha |
+| `B` / `Shift+B` | LUT | Next / previous LUT preset |
+| `F` | FX On/Off | Bypass colour effects (before/after compare; bypassed effects are not exported) |
+| `V` | Reset FX | Reset all colour effect controls |
+
+Sliders (double-click any slider to reset just that one):
+
+| Group | Control | Range |
+|-------|---------|-------|
+| — | LUT % | LUT strength, 0 – 100 |
+| Adjust | Brightness / Contrast | −100 … 100 |
+| Adjust | Saturation % | 0 (greyscale) – 200 |
+| Adjust | Hue ° | −180 … 180 |
+| Adjust | Temp | −100 (cool) … 100 (warm) |
+| Channels | R / G / B | Add/subtract from each colour channel, −255 … 255 |
+| Channels | A % | Opacity — GIF gets on/off transparency, WebP keeps full alpha |
+| Channels | RGB split px | Horizontal red/blue channel offset (chromatic aberration) |
+| Stylize | Vignette | Darken the edges, 0 – 100 |
+| Stylize | Grain | Animated film grain, 0 – 100 |
+| Stylize | Posterize | Colour levels per channel (0 = off) |
+| Stylize | Pixelate px | Block size (0 = off) |
+
+#### 📐 Transform
+
+Crop, rotate and flip are edits rather than effects, so they still apply when FX are bypassed.
+
+| Key | Button | Action |
+|-----|--------|--------|
+| `X` | Crop | Enter crop mode, then drag a rectangle on the preview (`Esc` cancels) |
+| — | Clear crop | Remove the crop |
+| `R` | Rotate 90° | Rotate clockwise |
+| `H` | Flip H | Mirror left ↔ right |
+| `U` | Flip V | Mirror top ↔ bottom |
+| — | Reset transform | Clear crop, rotation and flips |
+
+The preview stays pinned at the top; drag the divider to resize it, and scroll the panels below.
 
 #### 🛠️ Frame tools
 
@@ -131,6 +165,8 @@ Effects are non-destructive: they are applied on top of the frames in the previe
 | `4` | Halve frames | Keep every other frame |
 | `5` | Append Reverse | Append the reversed sequence (bounce loop) |
 | `6` | Reset cuts | Restore original loaded frames |
+| `7` | Reverse | Play the whole clip backwards |
+| `8` | Hold frame | Duplicate the current frame (press again for a longer hold) |
 | `Ctrl+Z` | Undo | Undo last edit |
 | `Ctrl+Y` | Redo | Redo last undone edit |
 
@@ -166,7 +202,7 @@ src/
 ├── main.rs              — GTK app entry, global CSS theme, Tokio runtime setup
 ├── capture.rs           — Portal handshake, GStreamer pipeline, ffmpeg frame extraction
 ├── export.rs            — GIF (two-pass palettegen) and WebP export via ffmpeg
-├── fx.rs                — Color FX: LUT presets, RGBA shifts, RGB split
+├── fx.rs                — Effects: LUT presets, adjustments, stylize, crop/rotate/flip
 └── ui/
     ├── mod.rs           — Module re-exports
     ├── load_window.rs   — Launcher window: record button + folder picker

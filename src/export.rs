@@ -71,8 +71,10 @@ fn plan_timing(frames: &[PathBuf], delay_ms: u32, speed: f64) -> (Vec<PathBuf>, 
 enum Input {
     /// Untouched source files listed in a concat demuxer file.
     Concat(tempfile::NamedTempFile),
-    /// Graded raw RGBA frames written to ffmpeg's stdin.
-    Raw { frames: Vec<PathBuf>, width: u32, height: u32, fx: FxParams },
+    /// Processed raw RGBA frames written to ffmpeg's stdin.
+    /// `src` is the first frame's size (others are resized to match); `out` is
+    /// the size after crop/rotate.
+    Raw { frames: Vec<PathBuf>, src: (u32, u32), out: (u32, u32), fx: FxParams },
 }
 
 impl Input {
@@ -81,9 +83,10 @@ impl Input {
             return Ok(Input::Concat(write_concat_list(&frames, delay_ms / 1000.0)?));
         }
         let first = frames.first().context("no frames to export")?;
-        let (width, height) = image::image_dimensions(first)
+        let src = image::image_dimensions(first)
             .with_context(|| format!("reading {}", first.display()))?;
-        Ok(Input::Raw { frames, width, height, fx })
+        let out = fx.output_dims(src.0, src.1);
+        Ok(Input::Raw { frames, src, out, fx })
     }
 
     fn args(&self, delay_ms: f64) -> Vec<String> {
@@ -92,7 +95,7 @@ impl Input {
                 "-f".into(), "concat".into(), "-safe".into(), "0".into(),
                 "-i".into(), list.path().to_string_lossy().into_owned(),
             ],
-            Input::Raw { width, height, .. } => vec![
+            Input::Raw { out: (width, height), .. } => vec![
                 "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(),
                 "-s".into(), format!("{width}x{height}"),
                 "-framerate".into(), format!("{:.6}", 1000.0 / delay_ms),
@@ -103,7 +106,7 @@ impl Input {
 
     /// Run ffmpeg with `args` (which must include `self.args()`), feeding raw frames if needed.
     fn run_ffmpeg(&self, args: &[String], step: &StepFn) -> Result<()> {
-        let Input::Raw { frames, width, height, fx } = self else {
+        let Input::Raw { frames, src, out, fx } = self else {
             return run("ffmpeg", args);
         };
         let mut child = Command::new("ffmpeg")
@@ -114,7 +117,7 @@ impl Input {
         let feed = (|| -> Result<()> {
             let mut stdin = child.stdin.take().context("ffmpeg stdin")?;
             let compiled = fx.compile();
-            let (w, h) = (*width, *height);
+            let (w, h) = *src;
             let n = frames.len();
             for (i, path) in frames.iter().enumerate() {
                 set_step(step, &format!("Applying FX {}/{n}…", i + 1));
@@ -124,7 +127,8 @@ impl Input {
                 if img.dimensions() != (w, h) {
                     img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
                 }
-                compiled.apply(&mut img, w as usize, h as usize, w as usize * 4);
+                let img = compiled.process(img, crate::fx::seed_for(path));
+                anyhow::ensure!(img.dimensions() == *out, "frame size changed during processing");
                 stdin.write_all(&img)?;
             }
             Ok(())
@@ -298,7 +302,11 @@ mod ffmpeg_tests {
         if !have_ffmpeg() { eprintln!("ffmpeg not found, skipping"); return; }
         let dir = tempfile::tempdir().unwrap();
         let frames = write_frames(dir.path(), 6);
-        let fx = FxParams { lut: Lut::Blue, r: 20, alpha: 80, split: 2, ..Default::default() };
+        let fx = FxParams {
+            lut: Lut::Thermal, r: 20, alpha: 80, split: 2, vignette: 40, grain: 30,
+            saturation: 150, hue: 30, crop: Some([4, 2, 20, 11]), rotate: 90, flip_h: true,
+            ..Default::default()
+        };
         let step: StepFn = Arc::new(Mutex::new(String::new()));
 
         let gif = dir.path().join("out.gif");
