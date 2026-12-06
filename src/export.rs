@@ -31,6 +31,24 @@ pub struct Progress {
     pub text: String,
     /// 0.0–1.0 when the amount of work is known, `None` to pulse.
     pub fraction: Option<f64>,
+    /// Set by the UI to ask the export to stop.
+    pub cancel: bool,
+}
+
+/// The export was cancelled through [`Progress::cancel`].
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+fn is_cancelled(step: &StepFn) -> bool {
+    step.lock().unwrap().cancel
 }
 
 pub type StepFn = Arc<Mutex<Progress>>;
@@ -54,7 +72,9 @@ fn set_step(step: &StepFn, msg: &str) {
 }
 
 fn set_progress(step: &StepFn, msg: &str, fraction: Option<f64>) {
-    *step.lock().unwrap() = Progress { text: msg.to_string(), fraction };
+    let mut p = step.lock().unwrap();
+    p.text = msg.to_string();
+    p.fraction = fraction;
 }
 
 fn ensure_ext(path: &Path, ext: &str) -> PathBuf {
@@ -137,48 +157,82 @@ impl Input {
         }
     }
 
-    /// Run ffmpeg with `args` (which must include `self.args()`), feeding raw frames if needed.
+    /// Run ffmpeg with `args` (which must include `self.args()`), feeding raw
+    /// frames if needed. Polls `step` for cancellation and kills ffmpeg if asked.
     fn run_ffmpeg(&self, args: &[String], step: &StepFn) -> Result<()> {
-        let Input::Raw { frames, src, out, render } = self else {
-            let child = Command::new("ffmpeg")
-                .args(args)
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("spawning ffmpeg")?;
-            return finish_ffmpeg(child, Ok(()));
-        };
+        let raw = matches!(self, Input::Raw { .. });
         let mut child = Command::new("ffmpeg")
             .args(args)
-            .stdin(Stdio::piped())
+            .stdin(if raw { Stdio::piped() } else { Stdio::null() })
             .stderr(Stdio::piped())
             .spawn()
             .context("spawning ffmpeg")?;
         let log = child.stderr.take().map(tail_stderr);
-        let feed = (|| -> Result<()> {
-            let mut stdin = child.stdin.take().context("ffmpeg stdin")?;
-            let compiled = render.fx.compile();
-            let (w, h) = *src;
-            let n = frames.len();
-            for (i, (idx, path)) in frames.iter().enumerate() {
-                set_progress(step, &format!("Rendering frame {}/{n}", i + 1), Some(i as f64 / n as f64));
-                let mut img = image::open(path)
-                    .with_context(|| format!("reading {}", path.display()))?
-                    .into_rgba8();
-                if img.dimensions() != (w, h) {
-                    img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+        let stdin = child.stdin.take();
+
+        std::thread::scope(|scope| {
+            // Frames are fed from another thread so this one can watch for Cancel
+            // even while a write is blocked on a busy ffmpeg.
+            let feeder = stdin.map(|stdin| scope.spawn(move || self.feed(stdin, step)));
+            let mut cancelled = false;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => {}
+                    Err(e) => break Err(e),
                 }
-                let mut img = compiled.process(img, crate::fx::seed_for(path));
-                for overlay in &render.overlays {
-                    overlay.composite(&mut img, *idx);
+                if !cancelled && is_cancelled(step) {
+                    cancelled = true;
+                    // Unblocks the feeder too: its next write fails.
+                    let _ = child.kill();
                 }
-                anyhow::ensure!(img.dimensions() == *out, "frame size changed during processing");
-                stdin.write_all(&img)?;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            };
+            let feed = match feeder.map(|h| h.join()) {
+                None | Some(Ok(Ok(()))) => Ok(()),
+                Some(Ok(Err(e))) => Err(e),
+                Some(Err(_)) => Err(anyhow::anyhow!("frame renderer crashed")),
+            };
+            let last = log.and_then(|h| h.join().ok()).unwrap_or_default();
+            if cancelled || is_cancelled(step) {
+                return Err(Cancelled.into());
             }
-            set_step(step, "Finishing…");
-            Ok(())
-        })();
-        // stdin is dropped above (closing the pipe) before we wait.
-        wait_ffmpeg(child, log, feed)
+            let status = status.context("waiting for ffmpeg")?;
+            // ffmpeg's own error wins over a feed error: when ffmpeg dies early,
+            // writing frames fails with a meaningless "broken pipe".
+            if !status.success() {
+                anyhow::bail!(if last.is_empty() { format!("ffmpeg exited with {status}") } else { format!("ffmpeg: {last}") });
+            }
+            feed
+        })
+    }
+
+    /// Render and write every raw frame to ffmpeg's stdin, then close it.
+    fn feed(&self, mut stdin: std::process::ChildStdin, step: &StepFn) -> Result<()> {
+        let Input::Raw { frames, src, out, render } = self else { return Ok(()) };
+        let compiled = render.fx.compile();
+        let (w, h) = *src;
+        let n = frames.len();
+        for (i, (idx, path)) in frames.iter().enumerate() {
+            if is_cancelled(step) {
+                return Err(Cancelled.into());
+            }
+            set_progress(step, &format!("Rendering frame {}/{n}", i + 1), Some(i as f64 / n as f64));
+            let mut img = image::open(path)
+                .with_context(|| format!("reading {}", path.display()))?
+                .into_rgba8();
+            if img.dimensions() != (w, h) {
+                img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+            }
+            let mut img = compiled.process(img, crate::fx::seed_for(path));
+            for overlay in &render.overlays {
+                overlay.composite(&mut img, *idx);
+            }
+            anyhow::ensure!(img.dimensions() == *out, "frame size changed during processing");
+            stdin.write_all(&img)?;
+        }
+        set_step(step, "Finishing…");
+        Ok(())
     }
 }
 
@@ -209,24 +263,24 @@ fn tail_stderr(stderr: std::process::ChildStderr) -> std::thread::JoinHandle<Str
     })
 }
 
-fn finish_ffmpeg(mut child: std::process::Child, feed: Result<()>) -> Result<()> {
-    let log = child.stderr.take().map(tail_stderr);
-    wait_ffmpeg(child, log, feed)
-}
-
-/// Wait for ffmpeg. Its own error wins over a feed error: when ffmpeg dies
-/// early, writing frames fails with a meaningless "broken pipe".
-fn wait_ffmpeg(
-    mut child: std::process::Child,
-    log: Option<std::thread::JoinHandle<String>>,
-    feed: Result<()>,
-) -> Result<()> {
-    let status = child.wait()?;
-    let last = log.and_then(|h| h.join().ok()).unwrap_or_default();
-    if !status.success() {
-        anyhow::bail!(if last.is_empty() { format!("ffmpeg exited with {status}") } else { format!("ffmpeg: {last}") });
+/// Encode to a temporary file next to `output` and move it into place only on
+/// success, so a cancelled or failed export neither leaves a broken file behind
+/// nor clobbers an existing one.
+fn encode_to(output: &Path, step: &StepFn, encode: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    if is_cancelled(step) {
+        return Err(Cancelled.into());
     }
-    feed
+    let name = output.file_name().context("output has no file name")?.to_string_lossy();
+    let ext = output.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    // Keep the extension last: ffmpeg picks the format from it.
+    let tmp = output.with_file_name(format!(".{name}.part-{}.{ext}", std::process::id()));
+    let result = encode(&tmp).and_then(|()| {
+        std::fs::rename(&tmp, output).with_context(|| format!("saving {}", output.display()))
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Single-pass GIF encode matching the shrink_gif.sh pipeline.
@@ -278,12 +332,11 @@ pub fn make_gif(
     set_step(&step, "Encoding GIF…");
     let mut args: Vec<String> = vec!["-y".into()];
     args.extend(input.args(delay));
-    args.extend([
-        "-vf".into(), vf,
-        "-loop".into(), "0".into(),
-        output.to_string_lossy().into_owned(),
-    ]);
-    input.run_ffmpeg(&args, &step)?;
+    args.extend(["-vf".into(), vf, "-loop".into(), "0".into()]);
+    encode_to(&output, &step, |tmp| {
+        args.push(tmp.to_string_lossy().into_owned());
+        input.run_ffmpeg(&args, &step)
+    })?;
 
     set_progress(&step, "Done", Some(1.0));
     Ok(output)
@@ -303,8 +356,6 @@ pub fn make_webp(
     let output = ensure_ext(output, "webp");
     let (frames, delay) = plan_timing(frames, delay_ms, speed);
     let input = Input::new(frames, delay, render)?;
-    let out_str = output.to_string_lossy().into_owned();
-
     let mut args: Vec<String> = vec!["-y".into()];
     args.extend(input.args(delay));
 
@@ -318,11 +369,13 @@ pub fn make_webp(
         "-quality".into(), "75".into(),
         "-compression_level".into(), "6".into(),
         "-loop".into(), "0".into(),
-        out_str.clone(),
     ]);
 
     set_step(&step, "Encoding WebP…");
-    input.run_ffmpeg(&args, &step)?;
+    encode_to(&output, &step, |tmp| {
+        args.push(tmp.to_string_lossy().into_owned());
+        input.run_ffmpeg(&args, &step)
+    })?;
     set_progress(&step, "Done", Some(1.0));
     Ok(output)
 }
@@ -426,6 +479,53 @@ mod ffmpeg_tests {
             let msg = err.to_string();
             assert!(msg.starts_with("ffmpeg: ") && !msg.contains("roken pipe"), "{msg}");
         }
+    }
+
+    /// Files in `dir` other than the source frames.
+    fn outputs(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.ends_with(".png"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn cancel_stops_export_and_keeps_existing_file() {
+        if !have_ffmpeg() { eprintln!("ffmpeg not found, skipping"); return; }
+        let dir = tempfile::tempdir().unwrap();
+        let frames = write_frames(dir.path(), 60);
+        let out = dir.path().join("out.gif");
+        std::fs::write(&out, b"previous export").unwrap();
+        let graded = || Render { fx: FxParams { lut: Lut::Blue, ..Default::default() }, ..Default::default() };
+
+        // Raw (FX) path, then concat path: cancel as soon as work starts.
+        for render in [graded(), Render::default()] {
+            let step = StepFn::default();
+            let watcher = {
+                let step = step.clone();
+                std::thread::spawn(move || loop {
+                    let mut p = step.lock().unwrap();
+                    if !p.text.is_empty() { p.cancel = true; break; }
+                    drop(p);
+                    std::thread::yield_now();
+                })
+            };
+            let started = std::time::Instant::now();
+            let err = make_gif(&frames, &out, 50, 0, 0, 1.0, render, step).unwrap_err();
+            watcher.join().unwrap();
+            assert!(err.is::<Cancelled>(), "{err:?}");
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            // No partial file, and the file already at the destination is untouched.
+            assert_eq!(outputs(dir.path()), vec!["out.gif"]);
+            assert_eq!(std::fs::read(&out).unwrap(), b"previous export");
+        }
+
+        // A normal export replaces it and leaves nothing else behind.
+        make_gif(&frames, &out, 50, 0, 0, 1.0, graded(), StepFn::default()).unwrap();
+        assert_eq!(outputs(dir.path()), vec!["out.gif"]);
+        assert_ne!(std::fs::read(&out).unwrap(), b"previous export");
     }
 
     #[test]

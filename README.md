@@ -204,7 +204,7 @@ Split the timeline into segments to export or delete sections independently.
 
 #### 💾 Export
 
-Both GIF and WebP export open a file-save dialog. Progress shows in a bar pinned to the top of the window, so you don't have to scroll down to the export panel to follow it. GIF and WebP can encode at the same time, each with its own row. A finished export shows the file name and size and clears itself after a few seconds. A failed one stays, in red, with ffmpeg's error, until you close it with ✕.
+Both GIF and WebP export open a file-save dialog. Progress shows in a bar pinned to the top of the window, so you don't have to scroll down to the export panel to follow it. GIF and WebP can encode at the same time, each with its own row. Click ✕ on a running export to cancel it. Exports are written to a temporary file and only moved into place when they finish, so cancelling or a failure never leaves a broken file behind or overwrites an existing one. A finished export shows the file name and size and clears itself after a few seconds. A failed one stays, in red, with ffmpeg's error, until you close it with ✕.
 
 | Key | Action |
 |-----|--------|
