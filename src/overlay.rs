@@ -12,6 +12,14 @@ use image::RgbaImage;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// A raster revision number that is never reused, so a cached raster can't be
+/// mistaken for a different version of the same overlay (e.g. after undo).
+pub fn next_rev() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static REV: AtomicU64 = AtomicU64::new(1);
+    REV.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub enum OverlayKind {
     /// Text or emoji, rendered with Pango.
@@ -64,7 +72,7 @@ pub struct Overlay {
 impl Overlay {
     pub fn text(id: u64, text: &str) -> Self {
         Self {
-            id, rev: 0,
+            id, rev: next_rev(),
             kind: OverlayKind::Text(text.into()),
             style: TextStyle::default(),
             x: 0.5, y: 0.85, size: 0.12, opacity: 1.0,
