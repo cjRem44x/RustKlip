@@ -204,7 +204,7 @@ Split the timeline into segments to export or delete sections independently.
 
 #### 💾 Export
 
-Both GIF and WebP export open a file-save dialog.
+Both GIF and WebP export open a file-save dialog. Progress shows in a bar pinned to the top of the window, so you don't have to scroll down to the export panel to follow it. GIF and WebP can encode at the same time, each with its own row. A finished export shows the file name and size and clears itself after a few seconds. A failed one stays, in red, with ffmpeg's error, until you close it with ✕.
 
 | Key | Action |
 |-----|--------|
@@ -231,6 +231,7 @@ src/
     ├── preview_window.rs — Frame editor, splicer, playback, export UI
     ├── overlay_panel.rs — Text & Stickers panel, on-preview drawing and dragging
     ├── history.rs       — Undo/redo stack with coalescing for slider drags and typing
+    ├── task_bar.rs      — Progress strip at the top of the window for running exports
     └── fire.rs          — Doom-fire particle simulation (GTK DrawingArea overlay)
 ```
 
