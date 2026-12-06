@@ -170,6 +170,16 @@ progressbar progress {
     box-shadow: 0 0 4px rgba(180, 0, 0, 0.45);
 }
 
+.task-bar {
+    background: rgba(8, 0, 0, 0.92);
+    border-bottom: 1px solid #330000;
+    padding: 4px 8px;
+}
+.task-bar .task-title { font-weight: bold; }
+.task-bar .task-ok { color: #44cc66; }
+.task-bar .task-err { color: #ff5544; }
+.task-bar progressbar trough { min-height: 10px; }
+
 scrollbar {
     background: transparent;
 }
@@ -437,6 +447,16 @@ progressbar progress {{
     border-radius: 1px;
     box-shadow: 0 0 4px rgba({shadow}, 0.45);
 }}
+
+.task-bar {{
+    background: {panel_bg};
+    border-bottom: 1px solid {border};
+    padding: 4px 8px;
+}}
+.task-bar .task-title {{ font-weight: bold; }}
+.task-bar .task-ok {{ color: #44cc66; }}
+.task-bar .task-err {{ color: #ff5544; }}
+.task-bar progressbar trough {{ min-height: 10px; }}
 
 scrollbar {{ background: transparent; }}
 scrollbar trough {{

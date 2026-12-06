@@ -25,7 +25,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-pub type StepFn = Arc<Mutex<String>>;
+/// What an export is doing right now, polled by the UI.
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub text: String,
+    /// 0.0–1.0 when the amount of work is known, `None` to pulse.
+    pub fraction: Option<f64>,
+}
+
+pub type StepFn = Arc<Mutex<Progress>>;
 
 /// Everything drawn onto the frames: effects, then text/sticker overlays.
 #[derive(Default)]
@@ -42,7 +50,11 @@ impl Render {
 }
 
 fn set_step(step: &StepFn, msg: &str) {
-    *step.lock().unwrap() = msg.to_string();
+    set_progress(step, msg, None);
+}
+
+fn set_progress(step: &StepFn, msg: &str, fraction: Option<f64>) {
+    *step.lock().unwrap() = Progress { text: msg.to_string(), fraction };
 }
 
 fn ensure_ext(path: &Path, ext: &str) -> PathBuf {
@@ -128,20 +140,27 @@ impl Input {
     /// Run ffmpeg with `args` (which must include `self.args()`), feeding raw frames if needed.
     fn run_ffmpeg(&self, args: &[String], step: &StepFn) -> Result<()> {
         let Input::Raw { frames, src, out, render } = self else {
-            return run("ffmpeg", args);
+            let child = Command::new("ffmpeg")
+                .args(args)
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("spawning ffmpeg")?;
+            return finish_ffmpeg(child, Ok(()));
         };
         let mut child = Command::new("ffmpeg")
             .args(args)
             .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .context("spawning ffmpeg")?;
+        let log = child.stderr.take().map(tail_stderr);
         let feed = (|| -> Result<()> {
             let mut stdin = child.stdin.take().context("ffmpeg stdin")?;
             let compiled = render.fx.compile();
             let (w, h) = *src;
             let n = frames.len();
             for (i, (idx, path)) in frames.iter().enumerate() {
-                set_step(step, &format!("Rendering frame {}/{n}…", i + 1));
+                set_progress(step, &format!("Rendering frame {}/{n}", i + 1), Some(i as f64 / n as f64));
                 let mut img = image::open(path)
                     .with_context(|| format!("reading {}", path.display()))?
                     .into_rgba8();
@@ -155,14 +174,59 @@ impl Input {
                 anyhow::ensure!(img.dimensions() == *out, "frame size changed during processing");
                 stdin.write_all(&img)?;
             }
+            set_step(step, "Finishing…");
             Ok(())
         })();
         // stdin is dropped above (closing the pipe) before we wait.
-        let status = child.wait()?;
-        feed?;
-        anyhow::ensure!(status.success(), "ffmpeg exited with {status}");
-        Ok(())
+        wait_ffmpeg(child, log, feed)
     }
+}
+
+/// Echo ffmpeg's stderr to ours (as before) while keeping its last message,
+/// so a failure can say why instead of just "exited with 1".
+fn tail_stderr(stderr: std::process::ChildStderr) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut last = String::new();
+        let mut line = Vec::new();
+        let mut keep = |line: &mut Vec<u8>| {
+            let text = String::from_utf8_lossy(line).trim().to_string();
+            // Skip the running "frame= … fps= …" stats; they're not errors.
+            if !text.is_empty() && !text.starts_with("frame=") && !text.starts_with("size=") {
+                last = text;
+            }
+            line.clear();
+        };
+        let (mut stderr, mut err, mut buf) = (stderr, std::io::stderr(), [0u8; 4096]);
+        while let Ok(n @ 1..) = stderr.read(&mut buf) {
+            let _ = err.write_all(&buf[..n]);
+            for &b in &buf[..n] {
+                if b == b'\n' || b == b'\r' { keep(&mut line) } else { line.push(b) }
+            }
+        }
+        keep(&mut line);
+        last
+    })
+}
+
+fn finish_ffmpeg(mut child: std::process::Child, feed: Result<()>) -> Result<()> {
+    let log = child.stderr.take().map(tail_stderr);
+    wait_ffmpeg(child, log, feed)
+}
+
+/// Wait for ffmpeg. Its own error wins over a feed error: when ffmpeg dies
+/// early, writing frames fails with a meaningless "broken pipe".
+fn wait_ffmpeg(
+    mut child: std::process::Child,
+    log: Option<std::thread::JoinHandle<String>>,
+    feed: Result<()>,
+) -> Result<()> {
+    let status = child.wait()?;
+    let last = log.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
+        anyhow::bail!(if last.is_empty() { format!("ffmpeg exited with {status}") } else { format!("ffmpeg: {last}") });
+    }
+    feed
 }
 
 /// Single-pass GIF encode matching the shrink_gif.sh pipeline.
@@ -182,7 +246,7 @@ pub fn make_gif(
     speed: f64,
     render: Render,
     step: StepFn,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let output = ensure_ext(output, "gif");
     let (frames, delay) = plan_timing(frames, delay_ms, speed);
     let input = Input::new(frames, delay, render)?;
@@ -221,8 +285,8 @@ pub fn make_gif(
     ]);
     input.run_ffmpeg(&args, &step)?;
 
-    set_step(&step, "Done");
-    Ok(())
+    set_progress(&step, "Done", Some(1.0));
+    Ok(output)
 }
 
 /// Animated WebP via libwebp at quality 75, compression level 6.
@@ -235,7 +299,7 @@ pub fn make_webp(
     speed: f64,
     render: Render,
     step: StepFn,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let output = ensure_ext(output, "webp");
     let (frames, delay) = plan_timing(frames, delay_ms, speed);
     let input = Input::new(frames, delay, render)?;
@@ -254,19 +318,13 @@ pub fn make_webp(
         "-quality".into(), "75".into(),
         "-compression_level".into(), "6".into(),
         "-loop".into(), "0".into(),
-        out_str,
+        out_str.clone(),
     ]);
 
     set_step(&step, "Encoding WebP…");
     input.run_ffmpeg(&args, &step)?;
-    set_step(&step, "Done");
-    Ok(())
-}
-
-fn run<S: AsRef<std::ffi::OsStr>>(cmd: &str, args: &[S]) -> Result<()> {
-    let status = Command::new(cmd).args(args).status()?;
-    anyhow::ensure!(status.success(), "{cmd} exited with {status}");
-    Ok(())
+    set_progress(&step, "Done", Some(1.0));
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -331,7 +389,7 @@ mod ffmpeg_tests {
             saturation: 150, hue: 30, crop: Some([4, 2, 20, 11]), rotate: 90, flip_h: true,
             ..Default::default()
         };
-        let step: StepFn = Arc::new(Mutex::new(String::new()));
+        let step: StepFn = StepFn::default();
 
         let gif = dir.path().join("out.gif");
         let render = || Render { fx, overlays: Vec::new() };
@@ -349,6 +407,28 @@ mod ffmpeg_tests {
     }
 
     #[test]
+    fn reports_progress_and_ffmpeg_errors() {
+        if !have_ffmpeg() { eprintln!("ffmpeg not found, skipping"); return; }
+        let dir = tempfile::tempdir().unwrap();
+        let frames = write_frames(dir.path(), 4);
+        let graded = || Render { fx: FxParams { lut: Lut::Blue, ..Default::default() }, ..Default::default() };
+
+        let step = StepFn::default();
+        let out = make_gif(&frames, &dir.path().join("p"), 50, 0, 0, 1.0, graded(), step.clone()).unwrap();
+        assert_eq!(out.extension().unwrap(), "gif");
+        assert_eq!(step.lock().unwrap().fraction, Some(1.0));
+
+        // Both the raw-pipe and concat paths surface ffmpeg's own message
+        // rather than "broken pipe" / a bare exit code.
+        let bad = Path::new("/nonexistent-rustklip-dir/out.gif");
+        for render in [graded(), Render::default()] {
+            let err = make_gif(&frames, bad, 50, 0, 0, 1.0, render, StepFn::default()).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.starts_with("ffmpeg: ") && !msg.contains("roken pipe"), "{msg}");
+        }
+    }
+
+    #[test]
     fn overlays_are_composited_on_their_frames_only() {
         use image::AnimationDecoder;
         if !have_ffmpeg() { eprintln!("ffmpeg not found, skipping"); return; }
@@ -362,7 +442,7 @@ mod ffmpeg_tests {
         let text = crate::overlay::Overlay::text(1, "Hi").to_raster(32, 16);
         let render = Render { fx: FxParams::default(), overlays: vec![sticker, text] };
         let gif = dir.path().join("ov.gif");
-        let step: StepFn = Arc::new(Mutex::new(String::new()));
+        let step: StepFn = StepFn::default();
         make_gif(&frames, &gif, 100, 0, 0, 1.0, render, step).unwrap();
 
         let file = std::io::BufReader::new(std::fs::File::open(&gif).unwrap());

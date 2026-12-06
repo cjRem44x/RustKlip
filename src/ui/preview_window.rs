@@ -1,10 +1,11 @@
 use crate::fx::{FxParams, Lut};
 use super::history::History;
 use super::overlay_panel::{self, OverlaySnap};
+use super::task_bar::TaskBar;
 use gtk::prelude::*;
 use gtk::{
     Adjustment, Box as GtkBox, Button, DropDown, FileDialog, Frame, Label, Orientation,
-    Picture, ProgressBar, Scale, ScrolledWindow, SpinButton, Window,
+    Picture, Scale, ScrolledWindow, SpinButton, Window,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -743,10 +744,12 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     delay_unit_frame.set_child(Some(&delay_unit_hbox));
 
     // --- Export sections ---
+    // Progress for exports shows in a strip pinned above everything else.
+    let tasks = TaskBar::new();
     let (gif_section, gif_save_btn, gif_delay_spin) =
-        build_gif_export(&state, &overlays, &window, recording_fps);
+        build_gif_export(&state, &overlays, &tasks, &window, recording_fps);
     let (webp_section, webp_save_btn, webp_delay_spin) =
-        build_webp_export(&state, &overlays, &window, recording_fps);
+        build_webp_export(&state, &overlays, &tasks, &window, recording_fps);
 
     // --- Assemble layout ---
     // Top pane: preview + transport, always visible.
@@ -806,7 +809,11 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
         root_scroll.add_controller(wheel);
     }
-    overlay.add_overlay(&paned);
+    let shell = GtkBox::new(Orientation::Vertical, 0);
+    paned.set_vexpand(true);
+    shell.append(tasks.widget());
+    shell.append(&paned);
+    overlay.add_overlay(&shell);
     window.set_child(Some(&overlay));
 
     // =================== SIGNAL WIRING ===================
@@ -1604,6 +1611,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 fn build_gif_export(
     state: &Arc<Mutex<PreviewState>>,
     overlays: &overlay_panel::Shared,
+    tasks: &TaskBar,
     parent: &Window,
     recording_fps: u32,
 ) -> (Frame, Button, SpinButton) {
@@ -1640,20 +1648,12 @@ fn build_gif_export(
     hbox.append(&width_vbox);
     hbox.append(&fps_vbox);
 
-    let progress_row = GtkBox::new(Orientation::Horizontal, 4);
-    let progress_bar = ProgressBar::new();
-    progress_bar.set_hexpand(true);
-    let step_label = Label::new(Some(""));
-    progress_row.append(&progress_bar);
-    progress_row.append(&step_label);
-    progress_row.set_visible(false);
-
     vbox.append(&hbox);
-    vbox.append(&progress_row);
     export_frame.set_child(Some(&vbox));
 
     let state = state.clone();
     let overlays = overlays.clone();
+    let tasks = tasks.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
     let width_spin_c = width_spin.clone();
@@ -1663,48 +1663,11 @@ fn build_gif_export(
         let delay_ms = delay_spin_c.value() as u32;
         let max_width = width_spin_c.value() as u32;
         let fps_cap = fps_cap_spin_c.value() as u32;
-        let btn = btn.clone();
-        let pr = progress_row.clone();
-        let pb = progress_bar.clone();
-        let sl = step_label.clone();
-        let dialog = FileDialog::new();
-        dialog.save(Some(&parent), gio::Cancellable::NONE, move |result: Result<gio::File, glib::Error>| {
-            if let Ok(file) = result {
-                if let Some(path) = file.path() {
-                    btn.set_sensitive(false);
-                    pr.set_visible(true);
-
-                    let step: Arc<Mutex<String>> = Arc::new(Mutex::new("Starting…".to_string()));
-                    let done = Rc::new(Cell::new(false));
-
-                    let step_t = step.clone(); let pb_t = pb.clone();
-                    let sl_t = sl.clone();     let done_t = done.clone();
-                    glib::timeout_add_local(Duration::from_millis(100), move || {
-                        sl_t.set_text(&step_t.lock().unwrap().clone());
-                        pb_t.pulse();
-                        if done_t.get() { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
-                    });
-
-                    let btn2 = btn.clone(); let sl2 = sl.clone(); let pr2 = pr.clone();
-                    let step_enc = step.clone();
-                    glib::spawn_future_local(async move {
-                        let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, speed, render, step_enc)
-                        }).await;
-                        done.set(true);
-                        match res {
-                            Ok(Ok(())) => sl2.set_text("Done"),
-                            Ok(Err(e)) => { eprintln!("GIF export failed: {e:?}"); sl2.set_text(&format!("Error: {e}")); }
-                            Err(e)     => { eprintln!("Export panicked: {e:?}");   sl2.set_text("Error"); }
-                        }
-                        let pr3 = pr2.clone();
-                        glib::timeout_add_local(Duration::from_secs(3), move || {
-                            pr3.set_visible(false); glib::ControlFlow::Break
-                        });
-                        btn2.set_sensitive(true);
-                    });
-                }
-            }
+        let tasks = tasks.clone();
+        save_dialog(&parent, btn, move |btn, path| {
+            run_export(&tasks, btn, "GIF", move |step| {
+                crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, speed, render, step)
+            });
         });
     });
 
@@ -1714,6 +1677,7 @@ fn build_gif_export(
 fn build_webp_export(
     state: &Arc<Mutex<PreviewState>>,
     overlays: &overlay_panel::Shared,
+    tasks: &TaskBar,
     parent: &Window,
     recording_fps: u32,
 ) -> (Frame, Button, SpinButton) {
@@ -1743,20 +1707,12 @@ fn build_webp_export(
     hbox.append(&delay_vbox);
     hbox.append(&width_vbox);
 
-    let progress_row = GtkBox::new(Orientation::Horizontal, 4);
-    let progress_bar = ProgressBar::new();
-    progress_bar.set_hexpand(true);
-    let step_label = Label::new(Some(""));
-    progress_row.append(&progress_bar);
-    progress_row.append(&step_label);
-    progress_row.set_visible(false);
-
     vbox.append(&hbox);
-    vbox.append(&progress_row);
     export_frame.set_child(Some(&vbox));
 
     let state = state.clone();
     let overlays = overlays.clone();
+    let tasks = tasks.clone();
     let parent = parent.clone();
     let delay_spin_c = delay_spin.clone();
     let width_spin_c = width_spin.clone();
@@ -1764,47 +1720,52 @@ fn build_webp_export(
         let (frames, speed, render) = export_inputs(&state, &overlays);
         let delay_ms = delay_spin_c.value() as u32;
         let max_width = width_spin_c.value() as u32;
-        let btn = btn.clone();
-        let pr = progress_row.clone(); let pb = progress_bar.clone(); let sl = step_label.clone();
-        let dialog = FileDialog::new();
-        dialog.save(Some(&parent), gio::Cancellable::NONE, move |result: Result<gio::File, glib::Error>| {
-            if let Ok(file) = result {
-                if let Some(path) = file.path() {
-                    btn.set_sensitive(false);
-                    pr.set_visible(true);
-                    let step: Arc<Mutex<String>> = Arc::new(Mutex::new("Starting…".to_string()));
-                    let done = Rc::new(Cell::new(false));
-                    let step_t = step.clone(); let pb_t = pb.clone();
-                    let sl_t = sl.clone();     let done_t = done.clone();
-                    glib::timeout_add_local(Duration::from_millis(100), move || {
-                        sl_t.set_text(&step_t.lock().unwrap().clone());
-                        pb_t.pulse();
-                        if done_t.get() { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
-                    });
-                    let btn2 = btn.clone(); let sl2 = sl.clone(); let pr2 = pr.clone();
-                    let step_enc = step.clone();
-                    glib::spawn_future_local(async move {
-                        let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_webp(&frames, &path, delay_ms, max_width, speed, render, step_enc)
-                        }).await;
-                        done.set(true);
-                        match res {
-                            Ok(Ok(())) => sl2.set_text("Done"),
-                            Ok(Err(e)) => { eprintln!("WebP export failed: {e:?}"); sl2.set_text(&format!("Error: {e}")); }
-                            Err(e)     => { eprintln!("Export panicked: {e:?}");    sl2.set_text("Error"); }
-                        }
-                        let pr3 = pr2.clone();
-                        glib::timeout_add_local(Duration::from_secs(3), move || {
-                            pr3.set_visible(false); glib::ControlFlow::Break
-                        });
-                        btn2.set_sensitive(true);
-                    });
-                }
-            }
+        let tasks = tasks.clone();
+        save_dialog(&parent, btn, move |btn, path| {
+            run_export(&tasks, btn, "WebP", move |step| {
+                crate::export::make_webp(&frames, &path, delay_ms, max_width, speed, render, step)
+            });
         });
     });
 
     (export_frame, save_btn, delay_spin)
+}
+
+/// Ask where to save, then hand the chosen path to `then`.
+fn save_dialog(parent: &Window, btn: &Button, then: impl FnOnce(&Button, PathBuf) + 'static) {
+    let btn = btn.clone();
+    FileDialog::new().save(Some(parent), gio::Cancellable::NONE, move |result: Result<gio::File, glib::Error>| {
+        if let Some(path) = result.ok().and_then(|f| f.path()) {
+            then(&btn, path);
+        }
+    });
+}
+
+/// Run an export on a worker thread, reporting progress in the top task bar.
+fn run_export(
+    tasks: &TaskBar,
+    btn: &Button,
+    kind: &'static str,
+    job: impl FnOnce(crate::export::StepFn) -> anyhow::Result<PathBuf> + Send + 'static,
+) {
+    let step = crate::export::StepFn::default();
+    let task = tasks.start(&format!("Export {kind}"), step.clone());
+    btn.set_sensitive(false);
+    let btn = btn.clone();
+    glib::spawn_future_local(async move {
+        let res = tokio::task::spawn_blocking(move || job(step)).await;
+        let outcome = match res {
+            Ok(Ok(path)) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let size = std::fs::metadata(&path).map(|m| human_size(m.len())).unwrap_or_default();
+                Ok(format!("Saved {name}  ({size})"))
+            }
+            Ok(Err(e)) => { eprintln!("{kind} export failed: {e:?}"); Err(format!("Failed: {e}")) }
+            Err(e)     => { eprintln!("{kind} export panicked: {e:?}"); Err("Failed: export crashed".into()) }
+        };
+        task.finish(outcome);
+        btn.set_sensitive(true);
+    });
 }
 
 // =================== HELPERS ===================
