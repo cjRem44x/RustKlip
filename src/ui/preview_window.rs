@@ -1,5 +1,6 @@
 use crate::fx::{FxParams, Lut};
-use super::overlay_panel;
+use super::history::History;
+use super::overlay_panel::{self, OverlaySnap};
 use gtk::prelude::*;
 use gtk::{
     Adjustment, Box as GtkBox, Button, DropDown, FileDialog, Frame, Label, Orientation,
@@ -14,6 +15,30 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 type Snapshot = (Vec<PathBuf>, Vec<usize>, usize);
+
+/// One undo step: the state of one part of the edit *before* a change.
+enum Edit {
+    /// Frame list, splits and position (frame tools, splicer).
+    Frames(Snapshot),
+    /// Colour effects and crop/rotate/flip.
+    Fx(FxParams),
+    /// Text and sticker overlays.
+    Overlays(OverlaySnap),
+}
+
+/// What an undo/redo changed, so the UI refreshes the right parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind { Frames, Fx, Overlays }
+
+impl Edit {
+    fn kind(&self) -> EditKind {
+        match self {
+            Edit::Frames(_) => EditKind::Frames,
+            Edit::Fx(_) => EditKind::Fx,
+            Edit::Overlays(_) => EditKind::Overlays,
+        }
+    }
+}
 type TextureCache = Rc<RefCell<HashMap<PathBuf, gtk::gdk::Texture>>>;
 
 /// Playback / export speed multipliers, slowest to fastest.
@@ -25,8 +50,8 @@ struct PreviewState {
     current_idx: usize,
     playing: bool,
     splits: Vec<usize>,
-    history: Vec<Snapshot>,
-    future: Vec<Snapshot>,
+    /// Undo history shared by frame edits, FX and overlays.
+    history: History<Edit>,
     /// Colour effect settings (non-destructive; applied in preview and export).
     fx: FxParams,
     /// When false, effects are bypassed (before/after toggle).
@@ -43,8 +68,7 @@ impl PreviewState {
             current_idx: 0,
             playing: false,
             splits: Vec::new(),
-            history: Vec::new(),
-            future: Vec::new(),
+            history: History::new(200),
             fx: FxParams::default(),
             fx_enabled: true,
             speed: 1.0,
@@ -73,25 +97,45 @@ impl PreviewState {
 
     fn push_history(&mut self) {
         let snap = self.snapshot();
-        self.history.push(snap);
-        if self.history.len() > 50 { self.history.remove(0); }
-        self.future.clear();
+        self.history.push(Edit::Frames(snap), None);
     }
 
-    fn undo(&mut self) -> bool {
-        if let Some(snap) = self.history.pop() {
-            self.future.push(self.snapshot());
-            (self.current_frames, self.splits, self.current_idx) = snap;
-            true
-        } else { false }
+    /// Change the FX settings as one undo step (coalesced by `key`).
+    fn set_fx(&mut self, fx: FxParams, key: Option<&str>) -> bool {
+        if fx == self.fx { return false; }
+        self.history.push(Edit::Fx(self.fx), key);
+        self.fx = fx;
+        true
     }
 
-    fn redo(&mut self) -> bool {
-        if let Some(snap) = self.future.pop() {
-            self.history.push(self.snapshot());
-            (self.current_frames, self.splits, self.current_idx) = snap;
-            true
-        } else { false }
+    /// Restore `e`, returning the state it replaced.
+    fn apply_edit(&mut self, e: Edit, overlays: &mut overlay_panel::Overlays) -> Edit {
+        match e {
+            Edit::Frames(snap) => {
+                let before = self.snapshot();
+                (self.current_frames, self.splits, self.current_idx) = snap;
+                self.current_idx = self.current_idx.min(self.current_frames.len().saturating_sub(1));
+                Edit::Frames(before)
+            }
+            Edit::Fx(fx) => Edit::Fx(std::mem::replace(&mut self.fx, fx)),
+            Edit::Overlays(snap) => Edit::Overlays(overlays.restore(snap)),
+        }
+    }
+
+    fn undo(&mut self, overlays: &mut overlay_panel::Overlays) -> Option<EditKind> {
+        let kind = self.history.peek_undo()?.kind();
+        let mut history = std::mem::replace(&mut self.history, History::new(0));
+        history.undo(|e| self.apply_edit(e, overlays));
+        self.history = history;
+        Some(kind)
+    }
+
+    fn redo(&mut self, overlays: &mut overlay_panel::Overlays) -> Option<EditKind> {
+        let kind = self.history.peek_redo()?.kind();
+        let mut history = std::mem::replace(&mut self.history, History::new(0));
+        history.redo(|e| self.apply_edit(e, overlays));
+        self.history = history;
+        Some(kind)
     }
 
     fn reset(&mut self) {
@@ -655,6 +699,13 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             let state = state.clone();
             Rc::new(move || state.lock().unwrap().current_idx)
         },
+        {
+            let (state, overlays) = (state.clone(), overlays.clone());
+            Rc::new(move |key: Option<String>| {
+                let snap = overlays.borrow().snapshot();
+                state.lock().unwrap().history.push(Edit::Overlays(snap), key.as_deref());
+            })
+        },
     );
 
     // --- Delay Unit ---
@@ -866,36 +917,6 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         btn.connect_clicked(move |_| { u(); refresh_seg_label(&state2, &l, &d); });
     }
 
-    // Undo / Redo
-    {
-        let state = state.clone();
-        let show_frame = show_frame.clone();
-        let refresh_meta = refresh_meta.clone();
-        let u = update_splits.clone();
-        let l = seg_label.clone();
-        let d = btn_del_seg.clone();
-        btn_undo.connect_clicked(move |_| {
-            if state.lock().unwrap().undo() {
-                u(); refresh_seg_label(&state, &l, &d);
-                show_frame(); refresh_meta();
-            }
-        });
-    }
-    {
-        let state = state.clone();
-        let show_frame = show_frame.clone();
-        let refresh_meta = refresh_meta.clone();
-        let u = update_splits.clone();
-        let l = seg_label.clone();
-        let d = btn_del_seg.clone();
-        btn_redo.connect_clicked(move |_| {
-            if state.lock().unwrap().redo() {
-                u(); refresh_seg_label(&state, &l, &d);
-                show_frame(); refresh_meta();
-            }
-        });
-    }
-
     // Splicer
     {
         let state = state.clone();
@@ -984,7 +1005,8 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let fx_syncing = fx_syncing.clone();
         let lut_drop = lut_drop.clone();
         let fx_scales = fx_scales.clone();
-        move || {
+        // `key` names the control, so a slider drag is a single undo step.
+        move |key: Option<&str>| {
             if fx_syncing.get() { return; }
             {
                 let mut st = state.lock().unwrap();
@@ -993,19 +1015,35 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 for (scale, spec) in fx_scales.iter() {
                     (spec.set)(&mut fx, scale.value());
                 }
-                if st.fx == fx { return; }
-                st.fx = fx;
+                if !st.set_fx(fx, key) { return; }
             }
             fx_cache.borrow_mut().clear();
             show_frame();
         }
     };
+    // Push state.fx back into the controls (after undo/redo) without recording.
+    let sync_fx_widgets = {
+        let state = state.clone();
+        let fx_syncing = fx_syncing.clone();
+        let lut_drop = lut_drop.clone();
+        let fx_scales = fx_scales.clone();
+        move || {
+            let fx = state.lock().unwrap().fx;
+            fx_syncing.set(true);
+            lut_drop.set_selected(fx.lut.index() as u32);
+            for (scale, spec) in fx_scales.iter() {
+                scale.set_value((spec.get)(&fx));
+            }
+            fx_syncing.set(false);
+        }
+    };
     {
         let f = apply_fx_controls.clone();
-        lut_drop.connect_selected_notify(move |_| f());
+        lut_drop.connect_selected_notify(move |_| f(Some("lut")));
         for (scale, spec) in fx_scales.iter() {
             let f = apply_fx_controls.clone();
-            scale.connect_value_changed(move |_| f());
+            let key = spec.label;
+            scale.connect_value_changed(move |_| f(Some(key)));
             // Double-click a slider to reset just that one.
             let click = gtk::GestureClick::new();
             let (sc, default) = (scale.clone(), spec.default);
@@ -1040,7 +1078,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 scale.set_value(spec.default);
             }
             fx_syncing.set(false);
-            apply();
+            apply(None);
         });
     }
 
@@ -1145,11 +1183,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let drag = gtk::GestureDrag::new();
         // Overlay being moved: (index, its x/y when the drag started).
         let ov_drag: Rc<Cell<Option<(usize, f64, f64)>>> = Rc::new(Cell::new(None));
+        // Overlays before the move, recorded for undo only if something moved.
+        let ov_before: Rc<RefCell<Option<OverlaySnap>>> = Rc::new(RefCell::new(None));
         {
             let (to_img, crop_sel, area) = (to_img.clone(), crop_sel.clone(), crop_area.clone());
             let crop_mode = crop_mode.clone();
             let (overlays, overlay_cache, out_dims) = (overlays.clone(), overlay_cache.clone(), out_dims.clone());
             let (state, ov_drag, sync) = (state.clone(), ov_drag.clone(), overlay_ui.sync.clone());
+            let ov_before = ov_before.clone();
             let window = window.downgrade();
             drag.connect_drag_begin(move |_, x, y| {
                 // Clicking the preview leaves any text field so shortcuts work again.
@@ -1162,6 +1203,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                     );
                     {
                         let mut ov = overlays.borrow_mut();
+                        *ov_before.borrow_mut() = hit.map(|_| ov.snapshot());
                         ov.selected = hit;
                         ov_drag.set(hit.map(|i| (i, ov.items[i].x, ov.items[i].y)));
                     }
@@ -1205,17 +1247,25 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             let set_crop_mode = set_crop_mode.clone();
             let crop_mode = crop_mode.clone();
             let ov_drag = ov_drag.clone();
+            let ov_before = ov_before.clone();
+            let overlays = overlays.clone();
             drag.connect_drag_end(move |_, _, _| {
                 if !crop_mode.get() {
-                    ov_drag.set(None);
+                    let moved = ov_drag.take().is_some_and(|(i, x0, y0)| {
+                        overlays.borrow().items.get(i).is_some_and(|o| o.x != x0 || o.y != y0)
+                    });
+                    if let (true, Some(before)) = (moved, ov_before.take()) {
+                        state.lock().unwrap().history.push(Edit::Overlays(before), None);
+                    }
                     return;
                 }
                 if let Some([x0, y0, x1, y1]) = crop_sel.get() {
                     let (x, y) = (x0.min(x1).round(), y0.min(y1).round());
                     let (w, h) = ((x0 - x1).abs().round(), (y0 - y1).abs().round());
                     if w >= 2.0 && h >= 2.0 {
-                        state.lock().unwrap().fx.crop =
-                            Some([x as u32, y as u32, w as u32, h as u32]);
+                        let mut st = state.lock().unwrap();
+                        let fx = FxParams { crop: Some([x as u32, y as u32, w as u32, h as u32]), ..st.fx };
+                        st.set_fx(fx, None);
                     }
                 }
                 set_crop_mode(false);
@@ -1232,8 +1282,13 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let state = state.clone();
         let geometry_changed = geometry_changed.clone();
         btn.connect_clicked(move |_| {
-            f(&mut state.lock().unwrap().fx);
-            geometry_changed();
+            let changed = {
+                let mut st = state.lock().unwrap();
+                let mut fx = st.fx;
+                f(&mut fx);
+                st.set_fx(fx, None)
+            };
+            if changed { geometry_changed(); }
         });
     };
     wire_geometry(&btn_crop_clear, |fx| fx.crop = None);
@@ -1246,6 +1301,48 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         fx.flip_h = false;
         fx.flip_v = false;
     });
+
+    // Undo / Redo — one history for frame edits, FX and overlays.
+    let after_history = {
+        let state = state.clone();
+        let show_frame = show_frame.clone();
+        let refresh_meta = refresh_meta.clone();
+        let update_splits = update_splits.clone();
+        let (seg_label, btn_del_seg) = (seg_label.clone(), btn_del_seg.clone());
+        let sync_fx_widgets = sync_fx_widgets.clone();
+        let geometry_changed = geometry_changed.clone();
+        let overlay_sync = overlay_ui.sync.clone();
+        let crop_area = crop_area.clone();
+        move |kind: EditKind| {
+            match kind {
+                EditKind::Frames => {
+                    update_splits();
+                    refresh_seg_label(&state, &seg_label, &btn_del_seg);
+                    show_frame();
+                    refresh_meta();
+                }
+                EditKind::Fx => {
+                    sync_fx_widgets();
+                    geometry_changed(); // clears the FX cache, redraws, updates labels
+                }
+                EditKind::Overlays => overlay_sync(),
+            }
+            crop_area.queue_draw();
+        }
+    };
+    for (btn, redo) in [(&btn_undo, false), (&btn_redo, true)] {
+        let state = state.clone();
+        let overlays = overlays.clone();
+        let after_history = after_history.clone();
+        btn.connect_clicked(move |_| {
+            let kind = {
+                let mut st = state.lock().unwrap();
+                let mut ov = overlays.borrow_mut();
+                if redo { st.redo(&mut ov) } else { st.undo(&mut ov) }
+            };
+            if let Some(kind) = kind { after_history(kind); }
+        });
+    }
 
     {
         let theme_btn_clone = theme_btn.clone();
@@ -1495,7 +1592,6 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             st.current_frames.clear();
             st.loaded_frames.clear();
             st.history.clear();
-            st.future.clear();
             glib::Propagation::Proceed
         });
     }
@@ -1857,37 +1953,41 @@ struct FxSliderSpec {
     min: f64,
     max: f64,
     default: f64,
+    get: fn(&FxParams) -> f64,
     set: fn(&mut FxParams, f64),
 }
 
-const fn spec(label: &'static str, min: f64, max: f64, default: f64, set: fn(&mut FxParams, f64)) -> FxSliderSpec {
-    FxSliderSpec { label, min, max, default, set }
+const fn spec(
+    label: &'static str, min: f64, max: f64, default: f64,
+    get: fn(&FxParams) -> f64, set: fn(&mut FxParams, f64),
+) -> FxSliderSpec {
+    FxSliderSpec { label, min, max, default, get, set }
 }
 
 /// Slider groups in the Color FX panel. The untitled group joins the LUT row.
 const FX_GROUPS: &[(&str, &[FxSliderSpec])] = &[
     ("", &[
-        spec("LUT %", 0.0, 100.0, 100.0, |p, v| p.intensity = v as f32),
+        spec("LUT %", 0.0, 100.0, 100.0, |p| p.intensity as f64, |p, v| p.intensity = v as f32),
     ]),
     ("Adjust", &[
-        spec("Brightness", -100.0, 100.0, 0.0, |p, v| p.brightness = v.round() as i32),
-        spec("Contrast",   -100.0, 100.0, 0.0, |p, v| p.contrast = v.round() as i32),
-        spec("Saturation %",  0.0, 200.0, 100.0, |p, v| p.saturation = v.round() as i32),
-        spec("Hue °",      -180.0, 180.0, 0.0, |p, v| p.hue = v.round() as i32),
-        spec("Temp",       -100.0, 100.0, 0.0, |p, v| p.temperature = v.round() as i32),
+        spec("Brightness", -100.0, 100.0, 0.0, |p| p.brightness as f64, |p, v| p.brightness = v.round() as i32),
+        spec("Contrast",   -100.0, 100.0, 0.0, |p| p.contrast as f64, |p, v| p.contrast = v.round() as i32),
+        spec("Saturation %",  0.0, 200.0, 100.0, |p| p.saturation as f64, |p, v| p.saturation = v.round() as i32),
+        spec("Hue °",      -180.0, 180.0, 0.0, |p| p.hue as f64, |p, v| p.hue = v.round() as i32),
+        spec("Temp",       -100.0, 100.0, 0.0, |p| p.temperature as f64, |p, v| p.temperature = v.round() as i32),
     ]),
     ("Channels", &[
-        spec("R", -255.0, 255.0, 0.0, |p, v| p.r = v.round() as i32),
-        spec("G", -255.0, 255.0, 0.0, |p, v| p.g = v.round() as i32),
-        spec("B", -255.0, 255.0, 0.0, |p, v| p.b = v.round() as i32),
-        spec("A %", 0.0, 100.0, 100.0, |p, v| p.alpha = v.round() as i32),
-        spec("RGB split px", 0.0, 40.0, 0.0, |p, v| p.split = v.round() as u32),
+        spec("R", -255.0, 255.0, 0.0, |p| p.r as f64, |p, v| p.r = v.round() as i32),
+        spec("G", -255.0, 255.0, 0.0, |p| p.g as f64, |p, v| p.g = v.round() as i32),
+        spec("B", -255.0, 255.0, 0.0, |p| p.b as f64, |p, v| p.b = v.round() as i32),
+        spec("A %", 0.0, 100.0, 100.0, |p| p.alpha as f64, |p, v| p.alpha = v.round() as i32),
+        spec("RGB split px", 0.0, 40.0, 0.0, |p| p.split as f64, |p, v| p.split = v.round() as u32),
     ]),
     ("Stylize", &[
-        spec("Vignette", 0.0, 100.0, 0.0, |p, v| p.vignette = v.round() as i32),
-        spec("Grain",    0.0, 100.0, 0.0, |p, v| p.grain = v.round() as i32),
-        spec("Posterize", 0.0, 16.0, 0.0, |p, v| p.posterize = v.round() as u32),
-        spec("Pixelate px", 0.0, 64.0, 0.0, |p, v| p.pixelate = v.round() as u32),
+        spec("Vignette", 0.0, 100.0, 0.0, |p| p.vignette as f64, |p, v| p.vignette = v.round() as i32),
+        spec("Grain",    0.0, 100.0, 0.0, |p| p.grain as f64, |p, v| p.grain = v.round() as i32),
+        spec("Posterize", 0.0, 16.0, 0.0, |p| p.posterize as f64, |p, v| p.posterize = v.round() as u32),
+        spec("Pixelate px", 0.0, 64.0, 0.0, |p| p.pixelate as f64, |p, v| p.pixelate = v.round() as u32),
     ]),
 ];
 
@@ -1920,8 +2020,83 @@ mod tests {
         assert_eq!(names, ["4", "3", "2", "1", "0"]);
         assert_eq!(st.splits, vec![3]);
         assert_eq!(st.current_idx, 3);
-        assert!(st.undo());
+        assert_eq!(st.undo(&mut Default::default()), Some(EditKind::Frames));
         assert_eq!(st.current_frames[0], PathBuf::from("0"));
+    }
+
+    #[test]
+    fn undo_walks_back_through_frames_fx_and_overlays_in_order() {
+        use crate::overlay::Overlay;
+        let mut st = state(4);
+        let mut ov = overlay_panel::Overlays::default();
+
+        // 1. frame edit
+        st.current_idx = 3;
+        st.delete_current();
+        // 2. FX edit
+        st.set_fx(FxParams { lut: Lut::Noir, ..st.fx }, None);
+        // 3. overlay edit (as the panel does it: record, then change)
+        st.history.push(Edit::Overlays(ov.snapshot()), None);
+        ov.items.push(Overlay::text(1, "hi"));
+        ov.selected = Some(0);
+        // 4. crop (stored with FX)
+        st.set_fx(FxParams { crop: Some([0, 0, 2, 2]), ..st.fx }, None);
+
+        assert_eq!(st.undo(&mut ov), Some(EditKind::Fx));
+        assert_eq!(st.fx.crop, None);
+        assert_eq!(st.fx.lut, Lut::Noir);
+        assert_eq!(st.undo(&mut ov), Some(EditKind::Overlays));
+        assert!(ov.items.is_empty() && ov.selected.is_none());
+        assert_eq!(st.undo(&mut ov), Some(EditKind::Fx));
+        assert_eq!(st.fx.lut, Lut::None);
+        assert_eq!(st.undo(&mut ov), Some(EditKind::Frames));
+        assert_eq!(st.current_frames.len(), 4);
+        assert_eq!(st.undo(&mut ov), None);
+
+        // and forward again
+        assert_eq!(st.redo(&mut ov), Some(EditKind::Frames));
+        assert_eq!(st.current_frames.len(), 3);
+        assert_eq!(st.redo(&mut ov), Some(EditKind::Fx));
+        assert_eq!(st.redo(&mut ov), Some(EditKind::Overlays));
+        assert_eq!(ov.items.len(), 1);
+        assert_eq!(ov.selected, Some(0));
+        assert_eq!(st.redo(&mut ov), Some(EditKind::Fx));
+        assert_eq!(st.fx.crop, Some([0, 0, 2, 2]));
+        assert_eq!(st.redo(&mut ov), None);
+    }
+
+    #[test]
+    fn slider_drag_is_one_undo_step() {
+        let mut st = state(2);
+        let mut ov = overlay_panel::Overlays::default();
+        for v in [10, 20, 30, 40] {
+            st.set_fx(FxParams { brightness: v, ..st.fx }, Some("Brightness"));
+        }
+        st.set_fx(FxParams { contrast: 5, ..st.fx }, Some("Contrast"));
+        st.undo(&mut ov);
+        assert_eq!((st.fx.brightness, st.fx.contrast), (40, 0));
+        st.undo(&mut ov);
+        assert_eq!(st.fx.brightness, 0);
+        assert_eq!(st.undo(&mut ov), None);
+    }
+
+    #[test]
+    fn unchanged_fx_records_nothing() {
+        let mut st = state(2);
+        assert!(!st.set_fx(st.fx, None));
+        assert_eq!(st.undo(&mut Default::default()), None);
+    }
+
+    #[test]
+    fn slider_getters_match_setters() {
+        let mut fx = FxParams::default();
+        for (_, specs) in FX_GROUPS {
+            for (i, spec) in specs.iter().enumerate() {
+                let v = (spec.min + (spec.max - spec.min) * (0.3 + 0.1 * i as f64)).round();
+                (spec.set)(&mut fx, v);
+                assert_eq!((spec.get)(&fx), v, "{}", spec.label);
+            }
+        }
     }
 
     #[test]

@@ -34,6 +34,19 @@ impl Overlays {
         self.selected = Some(self.items.len() - 1);
     }
 
+    /// Everything undo needs to restore (sticker images are shared, so this is cheap).
+    pub fn snapshot(&self) -> OverlaySnap {
+        (self.items.clone(), self.selected)
+    }
+
+    /// Restore a snapshot, returning the state it replaced.
+    pub fn restore(&mut self, snap: OverlaySnap) -> OverlaySnap {
+        let before = self.snapshot();
+        (self.items, self.selected) = snap;
+        self.selected = self.selected.filter(|&i| i < self.items.len());
+        before
+    }
+
     pub fn selected_mut(&mut self) -> Option<&mut Overlay> {
         self.selected.and_then(|i| self.items.get_mut(i))
     }
@@ -44,6 +57,11 @@ impl Overlays {
 }
 
 pub type Shared = Rc<RefCell<Overlays>>;
+pub type OverlaySnap = (Vec<Overlay>, Option<usize>);
+
+/// Called with an optional coalescing key just *before* an overlay edit, so
+/// the caller can record the current overlays for undo.
+pub type RecordFn = Rc<dyn Fn(Option<String>)>;
 
 /// Rasterised overlays for the preview, keyed by overlay id. Moving an overlay
 /// doesn't touch its raster, so dragging stays cheap.
@@ -167,6 +185,7 @@ pub fn build(
     parent: &gtk::Window,
     on_change: Rc<dyn Fn()>,
     current_idx: Rc<dyn Fn() -> usize>,
+    record: RecordFn,
 ) -> Panel {
     let frame = Frame::builder().label("Text & Stickers").build();
     let vbox = GtkBox::new(Orientation::Vertical, 4);
@@ -316,16 +335,20 @@ pub fn build(
         })
     };
 
-    // Apply `f` to the selected overlay; `restyle` re-rasterises it.
+    // Apply `f` to the selected overlay; `restyle` re-rasterises it. Edits with
+    // the same `key` in quick succession (slider drags, typing) are one undo step.
     let mutate = {
         let overlays = overlays.clone();
         let syncing = syncing.clone();
         let on_change = on_change.clone();
-        move |restyle: bool, f: &dyn Fn(&mut Overlay)| {
+        let record = record.clone();
+        move |key: Option<&str>, restyle: bool, f: &dyn Fn(&mut Overlay)| {
             if syncing.get() { return; }
+            let Some(id) = overlays.borrow().selected().map(|o| o.id) else { return };
+            record(key.map(|k| format!("{k}:{id}")));
             if let Some(o) = overlays.borrow_mut().selected_mut() {
                 f(o);
-                if restyle { o.rev += 1; }
+                if restyle { o.rev = overlay::next_rev(); }
             }
             on_change();
         }
@@ -335,8 +358,10 @@ pub fn build(
         let overlays = overlays.clone();
         let sync = sync.clone();
         let on_change = on_change.clone();
+        let record = record.clone();
         // New overlays show on every frame; narrow with the range buttons.
         move |make: &dyn Fn(u64) -> Overlay| {
+            record(None);
             {
                 let mut ov = overlays.borrow_mut();
                 let id = ov.next_id();
@@ -374,7 +399,7 @@ pub fn build(
         entry.connect_changed(move |e| {
             if syncing.get() { return; }
             let text = e.text().to_string();
-            mutate(true, &|o| if let OverlayKind::Text(t) = &mut o.kind { *t = text.clone(); });
+            mutate(Some("text"), true, &|o| if let OverlayKind::Text(t) = &mut o.kind { *t = text.clone(); });
             sync();
         });
     }
@@ -424,7 +449,10 @@ pub fn build(
         let overlays = overlays.clone();
         let sync = sync.clone();
         let on_change = on_change.clone();
+        let record = record.clone();
         btn_delete.connect_clicked(move |_| {
+            if overlays.borrow().selected().is_none() { return; }
+            record(None);
             {
                 let mut ov = overlays.borrow_mut();
                 if let Some(i) = ov.selected.take().filter(|&i| i < ov.items.len()) {
@@ -439,7 +467,10 @@ pub fn build(
         let overlays = overlays.clone();
         let sync = sync.clone();
         let on_change = on_change.clone();
+        let record = record.clone();
         btn_front.connect_clicked(move |_| {
+            if overlays.borrow().selected().is_none() { return; }
+            record(None);
             {
                 let mut ov = overlays.borrow_mut();
                 if let Some(i) = ov.selected {
@@ -458,7 +489,7 @@ pub fn build(
                 let mut desc = desc.clone();
                 desc.unset_fields(pango::FontMask::SIZE);
                 let font = desc.to_string();
-                mutate(true, &|o| o.style.font = font.clone());
+                mutate(None, true, &|o| o.style.font = font.clone());
             }
         });
     }
@@ -466,26 +497,26 @@ pub fn build(
         let mutate = mutate.clone();
         fill_btn.connect_rgba_notify(move |b| {
             let c = arr_of(&b.rgba());
-            mutate(true, &|o| o.style.fill = c);
+            mutate(Some("fill"), true, &|o| o.style.fill = c);
         });
     }
     {
         let mutate = mutate.clone();
         outline_btn.connect_rgba_notify(move |b| {
             let c = arr_of(&b.rgba());
-            mutate(true, &|o| o.style.outline = c);
+            mutate(Some("outline-colour"), true, &|o| o.style.outline = c);
         });
     }
-    let wire_scale = |scale: &Scale, f: fn(&mut Overlay, f64)| {
+    let wire_scale = |scale: &Scale, key: &'static str, f: fn(&mut Overlay, f64)| {
         let mutate = mutate.clone();
         scale.connect_value_changed(move |s| {
             let v = s.value();
-            mutate(true, &|o| f(o, v));
+            mutate(Some(key), true, &|o| f(o, v));
         });
     };
-    wire_scale(&size_scale, |o, v| o.size = v / 100.0);
-    wire_scale(&opacity_scale, |o, v| o.opacity = v / 100.0);
-    wire_scale(&outline_scale, |o, v| o.style.outline_width = v / 100.0);
+    wire_scale(&size_scale, "size", |o, v| o.size = v / 100.0);
+    wire_scale(&opacity_scale, "opacity", |o, v| o.opacity = v / 100.0);
+    wire_scale(&outline_scale, "outline", |o, v| o.style.outline_width = v / 100.0);
 
     let wire_range = |btn: &Button, f: fn(&mut Overlay, usize)| {
         let mutate = mutate.clone();
@@ -493,7 +524,7 @@ pub fn build(
         let current_idx = current_idx.clone();
         btn.connect_clicked(move |_| {
             let idx = current_idx();
-            mutate(false, &|o| f(o, idx));
+            mutate(None, false, &|o| f(o, idx));
             sync();
         });
     };

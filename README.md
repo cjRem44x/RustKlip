@@ -24,7 +24,7 @@ Records any monitor or window via the XDG Screencast portal, then gives you a fu
   - Halve frame count (keeps parity from current position)
   - Append-reverse (bounce/ping-pong loop) and full reverse
   - Hold frame (duplicate the current frame)
-  - Full undo/redo (up to 50 steps)
+  - Full undo/redo (up to 200 steps) covering frame edits, Color FX, transforms and text/stickers
 - 🎛️ **Color FX** — non-destructive and live in the preview, baked into exports
   - 20 LUT presets: Blue, Cyanotype, Teal & Orange, Warm, Mono, Noir, Sepia, Vintage, Faded, Bleach Bypass, Vivid, Golden Hour, Arctic, Cyberpunk, Synthwave, Matrix, Night Vision, Thermal, Infrared, Invert
   - Adjust: brightness, contrast, saturation, hue, temperature
@@ -186,8 +186,10 @@ Emoji use your system's colour emoji font (e.g. Noto Color Emoji).
 | `6` | Reset cuts | Restore original loaded frames |
 | `7` | Reverse | Play the whole clip backwards |
 | `8` | Hold frame | Duplicate the current frame (press again for a longer hold) |
-| `Ctrl+Z` | Undo | Undo last edit |
+| `Ctrl+Z` | Undo | Undo last edit — frame tools, splits, Color FX, crop/rotate/flip, or text/stickers |
 | `Ctrl+Y` | Redo | Redo last undone edit |
+
+Undo is one shared history, so it steps back through every kind of edit in the order you made them. A continuous change to one control — dragging a slider, typing a caption, moving a sticker — is a single step. The FX On/Off compare toggle (`F`) and speed are view settings and aren't recorded.
 
 #### 🔪 Splicer
 
@@ -228,6 +230,7 @@ src/
     ├── load_window.rs   — Launcher window: record button + folder picker
     ├── preview_window.rs — Frame editor, splicer, playback, export UI
     ├── overlay_panel.rs — Text & Stickers panel, on-preview drawing and dragging
+    ├── history.rs       — Undo/redo stack with coalescing for slider drags and typing
     └── fire.rs          — Doom-fire particle simulation (GTK DrawingArea overlay)
 ```
 
