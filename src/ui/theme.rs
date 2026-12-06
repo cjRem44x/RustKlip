@@ -11,7 +11,7 @@ window, decoration {
     background: #000000;
 }
 
-box, overlay, grid, stack, flowbox, flowboxchild,
+box, overlay, grid, stack, flowbox, flowboxchild, paned,
 scrolledwindow, viewport,
 picture, drawingarea {
     background: transparent;
@@ -175,6 +175,8 @@ scrollbar slider:hover {
     background: #4e0000;
     border-color: #700000;
 }
+paned > separator { background: #280000; min-height: 6px; }
+paned > separator:hover { background: #700000; }
 scrollbar button { background: transparent; border: none; color: #2a0000; }
 scrollbar button:hover { color: #550000; }
 
@@ -287,7 +289,7 @@ window, decoration {{
     background: {bg};
 }}
 
-box, overlay, grid, stack, flowbox, flowboxchild,
+box, overlay, grid, stack, flowbox, flowboxchild, paned,
 scrolledwindow, viewport,
 picture, drawingarea {{
     background: transparent;
@@ -423,6 +425,8 @@ scrollbar slider {{
     border: 1px solid {accent};
 }}
 scrollbar slider:hover {{ background: {accent}; border-color: {accent_bright}; }}
+paned > separator {{ background: {border}; min-height: 6px; }}
+paned > separator:hover {{ background: {accent}; }}
 scrollbar button {{ background: transparent; border: none; color: {border}; }}
 scrollbar button:hover {{ color: {accent}; }}
 

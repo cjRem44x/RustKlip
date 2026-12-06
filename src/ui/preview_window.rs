@@ -50,8 +50,10 @@ impl PreviewState {
         }
     }
 
+    /// Settings to render/export with. The FX bypass drops colour effects only;
+    /// crop/rotate/flip are edits and always apply.
     fn effective_fx(&self) -> FxParams {
-        if self.fx_enabled { self.fx } else { FxParams::default() }
+        if self.fx_enabled { self.fx } else { self.fx.geometry_only() }
     }
 
     /// Move one step through `SPEEDS`; returns the new speed.
@@ -150,6 +152,29 @@ impl PreviewState {
         self.current_frames.extend(rev);
     }
 
+    /// Play the whole clip backwards.
+    fn reverse(&mut self) {
+        let n = self.current_frames.len();
+        if n <= 1 { return; }
+        self.push_history();
+        self.current_frames.reverse();
+        for s in &mut self.splits { *s = n - *s; }
+        self.splits.sort_unstable();
+        self.current_idx = n - 1 - self.current_idx;
+    }
+
+    /// Insert a copy of the current frame after it (a hold) and move onto it,
+    /// so repeated presses lengthen the hold.
+    fn duplicate_current(&mut self) {
+        if self.current_frames.is_empty() { return; }
+        self.push_history();
+        let idx = self.current_idx;
+        let frame = self.current_frames[idx].clone();
+        self.current_frames.insert(idx + 1, frame);
+        for s in &mut self.splits { if *s > idx { *s += 1; } }
+        self.current_idx = idx + 1;
+    }
+
     fn step(&mut self, delta: isize) {
         let n = self.current_frames.len() as isize;
         if n == 0 { return; }
@@ -241,11 +266,25 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         .vexpand(true)
         .hexpand(true)
         .min_content_width(400)
-        .min_content_height(300)
+        .min_content_height(140)
         .build();
     let picture = Picture::new();
     picture.set_can_shrink(true);
-    scroll.set_child(Some(&picture));
+    picture.set_content_fit(gtk::ContentFit::Contain);
+    // Crop selection is drawn (and dragged) on a layer above the picture.
+    let crop_area = gtk::DrawingArea::new();
+    crop_area.set_can_target(false);
+    let pic_overlay = gtk::Overlay::new();
+    pic_overlay.set_child(Some(&picture));
+    pic_overlay.add_overlay(&crop_area);
+    scroll.set_child(Some(&pic_overlay));
+
+    // Crop mode shows the uncropped source so a new rectangle can be dragged.
+    let crop_mode = Rc::new(Cell::new(false));
+    // Selection being dragged, in source pixels: [x0, y0, x1, y1].
+    let crop_sel: Rc<Cell<Option<[f64; 4]>>> = Rc::new(Cell::new(None));
+    // Source size of the frame on screen (before crop/rotate).
+    let src_dims = Rc::new(Cell::new((0u32, 0u32)));
 
     let scrubber_adj = Adjustment::new(1.0, 1.0, total as f64 + 1.0, 1.0, 1.0, 0.0);
     let scrubber = Scale::new(Orientation::Horizontal, Some(&scrubber_adj));
@@ -278,14 +317,20 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let texture_cache = texture_cache.clone();
         let fx_cache = fx_cache.clone();
         let seg_strip = seg_strip.clone();
+        let crop_mode = crop_mode.clone();
+        let crop_area = crop_area.clone();
+        let src_dims = src_dims.clone();
         move || {
-            let (n, idx, path, fx) = {
+            let (n, idx, path, mut fx) = {
                 let st = state.lock().unwrap();
                 let n = st.current_frames.len();
                 let idx = st.current_idx;
                 let path = st.current_frames.get(idx).cloned();
                 (n, idx, path, st.effective_fx())
             };
+            if crop_mode.get() {
+                fx = fx.without_geometry();
+            }
             scrubber_updating.set(true);
             scrubber_adj.set_upper(n as f64 + 1.0);
             scrubber_adj.set_value(idx as f64 + 1.0);
@@ -294,11 +339,15 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             if let Some(ref path) = path {
                 let cache = texture_cache.borrow();
                 let base = cache.get(path);
+                if let Some(base) = base {
+                    src_dims.set((base.width() as u32, base.height() as u32));
+                    crop_area.queue_draw();
+                }
                 let tex = match base {
                     Some(base) if !fx.is_identity() => {
                         let mut fxc = fx_cache.borrow_mut();
                         fxc.entry(path.clone())
-                            .or_insert_with(|| apply_fx_texture(base, &fx))
+                            .or_insert_with(|| apply_fx_texture(base, &fx, crate::fx::seed_for(path)))
                             .clone()
                     }
                     Some(base) => base.clone(),
@@ -320,9 +369,9 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let meta_label = meta_label.clone();
         let fps = recording_fps.max(1);
         move || {
-            let (frames, n_splits, speed) = {
+            let (frames, n_splits, speed, fx) = {
                 let st = state.lock().unwrap();
-                (st.current_frames.clone(), st.splits.len(), st.speed)
+                (st.current_frames.clone(), st.splits.len(), st.speed, st.effective_fx())
             };
             let n = frames.len();
             let meta_label = meta_label.clone();
@@ -333,7 +382,8 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                         .map(|m| m.len())
                         .sum();
                     let dims = frames.first()
-                        .and_then(|p| image::image_dimensions(p).ok());
+                        .and_then(|p| image::image_dimensions(p).ok())
+                        .map(|(w, h)| fx.output_dims(w, h));
                     (size, dims)
                 }).await.unwrap_or((0, None));
 
@@ -469,7 +519,11 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     let btn_halve      = Button::with_label("Halve frames [4]");
     let btn_append_rev = Button::with_label("Append Reverse [5]");
     let btn_reset      = Button::with_label("Reset cuts [6]");
-    for b in [&btn_trim_left, &btn_trim_right, &btn_delete, &btn_halve, &btn_append_rev, &btn_reset] {
+    let btn_reverse    = Button::with_label("Reverse [7]");
+    let btn_duplicate  = Button::with_label("Hold frame [8]");
+    btn_duplicate.set_tooltip_text(Some("Duplicate the current frame (press repeatedly for a longer hold)"));
+    for b in [&btn_trim_left, &btn_trim_right, &btn_delete, &btn_halve, &btn_append_rev,
+              &btn_reverse, &btn_duplicate, &btn_reset] {
         b.set_can_focus(false);
         tools_row1.append(b);
     }
@@ -522,33 +576,62 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     let lut_names: Vec<&str> = Lut::ALL.iter().map(|l| l.name()).collect();
     let lut_drop = DropDown::from_strings(&lut_names);
     lut_drop.set_can_focus(false);
-    lut_drop.set_tooltip_text(Some("Color LUT [B] cycles"));
-    let (intensity_box, intensity_scale) = fx_slider("LUT %", 0.0, 100.0, 100.0);
-    let (split_box, split_scale) = fx_slider("RGB split px", 0.0, 40.0, 0.0);
+    lut_drop.set_tooltip_text(Some("Color LUT — B next, Shift+B previous"));
     let btn_fx_toggle = Button::with_label("FX On [F]");
+    btn_fx_toggle.set_tooltip_text(Some("Bypass colour effects to compare before/after"));
     let btn_fx_reset = Button::with_label("Reset FX [V]");
     for b in [&btn_fx_toggle, &btn_fx_reset] {
         b.set_can_focus(false);
     }
     fx_row1.append(&Label::new(Some("LUT [B]")));
     fx_row1.append(&lut_drop);
-    fx_row1.append(&intensity_box);
-    fx_row1.append(&split_box);
+    fx_vbox.append(&fx_row1);
+
+    // Every slider, paired with the spec that maps it onto FxParams.
+    let mut fx_scales: Vec<(Scale, &'static FxSliderSpec)> = Vec::new();
+    for (title, specs) in FX_GROUPS {
+        let row = if title.is_empty() { fx_row1.clone() } else {
+            let heading = Label::new(Some(title));
+            heading.add_css_class("dim-label");
+            heading.set_xalign(0.0);
+            heading.set_margin_top(4);
+            fx_vbox.append(&heading);
+            let row = flow_row();
+            row.set_homogeneous(true);
+            row.set_min_children_per_line(1);
+            row.set_max_children_per_line(5);
+            fx_vbox.append(&row);
+            row
+        };
+        for spec in specs.iter() {
+            let (bx, scale) = fx_slider(spec.label, spec.min, spec.max, spec.default);
+            row.append(&bx);
+            fx_scales.push((scale, spec));
+        }
+    }
     fx_row1.append(&btn_fx_toggle);
     fx_row1.append(&btn_fx_reset);
-
-    let fx_row2 = flow_row();
-    let (r_box, r_scale) = fx_slider("R", -255.0, 255.0, 0.0);
-    let (g_box, g_scale) = fx_slider("G", -255.0, 255.0, 0.0);
-    let (b_box, b_scale) = fx_slider("B", -255.0, 255.0, 0.0);
-    let (a_box, a_scale) = fx_slider("A %", 0.0, 100.0, 100.0);
-    for bx in [&r_box, &g_box, &b_box, &a_box] {
-        fx_row2.append(bx);
-    }
-
-    fx_vbox.append(&fx_row1);
-    fx_vbox.append(&fx_row2);
     fx_frame.set_child(Some(&fx_vbox));
+
+    // --- Transform ---
+    let transform_frame = Frame::builder().label("Transform").build();
+    let tf_row = flow_row();
+    tf_row.set_margin_top(6); tf_row.set_margin_bottom(6);
+    tf_row.set_margin_start(8); tf_row.set_margin_end(8);
+    let btn_crop       = Button::with_label("Crop [X]");
+    btn_crop.set_tooltip_text(Some("Then drag a rectangle on the preview (Esc cancels)"));
+    let btn_crop_clear = Button::with_label("Clear crop");
+    let btn_rotate     = Button::with_label("Rotate 90° [R]");
+    let btn_flip_h     = Button::with_label("Flip H [H]");
+    let btn_flip_v     = Button::with_label("Flip V [U]");
+    let btn_tf_reset   = Button::with_label("Reset transform");
+    let tf_label       = Label::new(None);
+    for b in [&btn_crop, &btn_crop_clear, &btn_rotate, &btn_flip_h, &btn_flip_v, &btn_tf_reset] {
+        b.set_can_focus(false);
+        tf_row.append(b);
+    }
+    tf_row.append(&tf_label);
+    transform_frame.set_child(Some(&tf_row));
 
     // --- Delay Unit ---
     let delay_unit_frame = Frame::builder().label("Delay Unit").build();
@@ -591,28 +674,45 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         build_webp_export(&state, &window, recording_fps);
 
     // --- Assemble layout ---
+    // Top pane: preview + transport, always visible.
     root.append(&theme_box);
     root.append(&scroll);
     root.append(&scrubber);
     root.append(&seg_strip);
     root.append(&meta_label);
     root.append(&playback_box);
-    root.append(&tools_frame);
-    root.append(&splicer_frame);
-    root.append(&fx_frame);
-    root.append(&delay_unit_frame);
-    root.append(&gif_section);
-    root.append(&webp_section);
+    // Bottom pane: tool panels, scrolls independently.
+    let panels = GtkBox::new(Orientation::Vertical, 0);
+    panels.append(&tools_frame);
+    panels.append(&splicer_frame);
+    panels.append(&fx_frame);
+    panels.append(&transform_frame);
+    panels.append(&delay_unit_frame);
+    panels.append(&gif_section);
+    panels.append(&webp_section);
 
     let overlay = gtk::Overlay::new();
     crate::ui::fire::attach(&overlay);
     // Overlay children don't contribute to the window's size request, so without
     // this the controls get clipped when the window is smaller than the layout.
-    // Scroll instead; rows are FlowBoxes so they wrap before needing to scroll sideways.
+    // The panels scroll instead (rows are FlowBoxes, so they wrap before needing
+    // to scroll sideways), while the preview stays put above a draggable divider
+    // so you can watch the image while adjusting effects.
     let root_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .vscrollbar_policy(gtk::PolicyType::Automatic)
-        .child(&root)
+        .child(&panels)
+        .build();
+    let paned = gtk::Paned::builder()
+        .orientation(Orientation::Vertical)
+        .start_child(&root)
+        .end_child(&root_scroll)
+        .resize_start_child(true)
+        .resize_end_child(true)
+        .shrink_start_child(true)
+        .shrink_end_child(true)
+        .wide_handle(true)
+        .position(470)
         .build();
     // The mouse wheel always scrolls the window: otherwise scrolling past a spin
     // button or slider would silently change its value (e.g. GIF width or delay).
@@ -630,7 +730,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
         root_scroll.add_controller(wheel);
     }
-    overlay.add_overlay(&root_scroll);
+    overlay.add_overlay(&paned);
     window.set_child(Some(&overlay));
 
     // =================== SIGNAL WIRING ===================
@@ -729,8 +829,11 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     wire_tool_btn(&btn_halve,      &state, &show_frame, &refresh_meta, |s| s.halve());
     wire_tool_btn(&btn_append_rev, &state, &show_frame, &refresh_meta, |s| s.append_reverse());
     wire_tool_btn(&btn_reset,      &state, &show_frame, &refresh_meta, |s| s.reset());
+    wire_tool_btn(&btn_reverse,    &state, &show_frame, &refresh_meta, |s| s.reverse());
+    wire_tool_btn(&btn_duplicate,  &state, &show_frame, &refresh_meta, |s| s.duplicate_current());
 
-    for btn in [&btn_trim_left, &btn_trim_right, &btn_delete, &btn_halve, &btn_append_rev, &btn_reset] {
+    for btn in [&btn_trim_left, &btn_trim_right, &btn_delete, &btn_halve, &btn_append_rev,
+                &btn_reset, &btn_reverse, &btn_duplicate] {
         let u = update_splits.clone();
         let l = seg_label.clone();
         let d = btn_del_seg.clone();
@@ -845,30 +948,26 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         btn_faster.connect_clicked(move |_| cs(1));
     }
 
-    // Colour FX: every control writes the full parameter set back into state.
+    // Colour FX: every control writes its own fields back into state.fx
+    // (crop/rotate/flip live there too and are left alone here).
     let fx_syncing = Rc::new(Cell::new(false));
+    let fx_scales = Rc::new(fx_scales);
     let apply_fx_controls = {
         let state = state.clone();
         let fx_cache = fx_cache.clone();
         let show_frame = show_frame.clone();
         let fx_syncing = fx_syncing.clone();
         let lut_drop = lut_drop.clone();
-        let (intensity_scale, split_scale) = (intensity_scale.clone(), split_scale.clone());
-        let (r_scale, g_scale, b_scale, a_scale) =
-            (r_scale.clone(), g_scale.clone(), b_scale.clone(), a_scale.clone());
+        let fx_scales = fx_scales.clone();
         move || {
             if fx_syncing.get() { return; }
-            let fx = FxParams {
-                lut: Lut::from_index(lut_drop.selected() as usize),
-                intensity: intensity_scale.value() as f32,
-                r: r_scale.value().round() as i32,
-                g: g_scale.value().round() as i32,
-                b: b_scale.value().round() as i32,
-                alpha: a_scale.value().round() as i32,
-                split: split_scale.value().round() as u32,
-            };
             {
                 let mut st = state.lock().unwrap();
+                let mut fx = st.fx;
+                fx.lut = Lut::from_index(lut_drop.selected() as usize);
+                for (scale, spec) in fx_scales.iter() {
+                    (spec.set)(&mut fx, scale.value());
+                }
                 if st.fx == fx { return; }
                 st.fx = fx;
             }
@@ -879,9 +978,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     {
         let f = apply_fx_controls.clone();
         lut_drop.connect_selected_notify(move |_| f());
-        for scale in [&intensity_scale, &split_scale, &r_scale, &g_scale, &b_scale, &a_scale] {
+        for (scale, spec) in fx_scales.iter() {
             let f = apply_fx_controls.clone();
             scale.connect_value_changed(move |_| f());
+            // Double-click a slider to reset just that one.
+            let click = gtk::GestureClick::new();
+            let (sc, default) = (scale.clone(), spec.default);
+            click.connect_pressed(move |_, n, _, _| if n == 2 { sc.set_value(default); });
+            scale.add_controller(click);
         }
     }
     {
@@ -903,23 +1007,171 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let apply = apply_fx_controls.clone();
         let fx_syncing = fx_syncing.clone();
         let lut_drop = lut_drop.clone();
-        let (intensity_scale, split_scale) = (intensity_scale.clone(), split_scale.clone());
-        let (r_scale, g_scale, b_scale, a_scale) =
-            (r_scale.clone(), g_scale.clone(), b_scale.clone(), a_scale.clone());
+        let fx_scales = fx_scales.clone();
         btn_fx_reset.connect_clicked(move |_| {
-            let d = FxParams::default();
             fx_syncing.set(true);
-            lut_drop.set_selected(d.lut.index() as u32);
-            intensity_scale.set_value(d.intensity as f64);
-            split_scale.set_value(d.split as f64);
-            r_scale.set_value(d.r as f64);
-            g_scale.set_value(d.g as f64);
-            b_scale.set_value(d.b as f64);
-            a_scale.set_value(d.alpha as f64);
+            lut_drop.set_selected(Lut::None.index() as u32);
+            for (scale, spec) in fx_scales.iter() {
+                scale.set_value(spec.default);
+            }
             fx_syncing.set(false);
             apply();
         });
     }
+
+    // Transform: crop / rotate / flip
+    let geometry_changed = {
+        let state = state.clone();
+        let fx_cache = fx_cache.clone();
+        let show_frame = show_frame.clone();
+        let refresh_meta = refresh_meta.clone();
+        let tf_label = tf_label.clone();
+        let src_dims = src_dims.clone();
+        move || {
+            fx_cache.borrow_mut().clear();
+            show_frame();
+            refresh_meta();
+            let fx = state.lock().unwrap().fx;
+            let (w, h) = src_dims.get();
+            let mut parts = Vec::new();
+            if let Some([_, _, cw, ch]) = fx.crop { parts.push(format!("crop {cw}×{ch}")); }
+            if fx.rotation() != 0 { parts.push(format!("{}°", fx.rotation())); }
+            if fx.flip_h { parts.push("flip H".into()); }
+            if fx.flip_v { parts.push("flip V".into()); }
+            if w > 0 && !parts.is_empty() {
+                let (ow, oh) = fx.output_dims(w, h);
+                parts.push(format!("→ {ow}×{oh}"));
+            }
+            tf_label.set_text(&parts.join("  •  "));
+        }
+    };
+    let set_crop_mode = {
+        let crop_mode = crop_mode.clone();
+        let crop_sel = crop_sel.clone();
+        let crop_area = crop_area.clone();
+        let btn_crop = btn_crop.clone();
+        let geometry_changed = geometry_changed.clone();
+        move |on: bool| {
+            crop_mode.set(on);
+            crop_sel.set(None);
+            crop_area.set_can_target(on);
+            btn_crop.set_label(if on { "Drag on image… [Esc]" } else { "Crop [X]" });
+            geometry_changed();
+            crop_area.queue_draw();
+        }
+    };
+    {
+        let state = state.clone();
+        let crop_mode = crop_mode.clone();
+        let crop_sel = crop_sel.clone();
+        let src_dims = src_dims.clone();
+        crop_area.set_draw_func(move |_, cr, w, h| {
+            if !crop_mode.get() { return; }
+            let (iw, ih) = src_dims.get();
+            if iw == 0 || ih == 0 { return; }
+            let (iw, ih) = (iw as f64, ih as f64);
+            let (ox, oy, s) = fit_rect(w as f64, h as f64, iw, ih);
+            let sel = crop_sel.get().or_else(|| {
+                state.lock().unwrap().fx.crop
+                    .map(|[x, y, w, h]| [x as f64, y as f64, (x + w) as f64, (y + h) as f64])
+            });
+            let Some([x0, y0, x1, y1]) = sel else {
+                // No selection yet: outline the image to show where to drag.
+                cr.set_source_rgba(0.92, 0.32, 0.04, 0.9);
+                cr.set_line_width(2.0);
+                cr.set_dash(&[6.0, 4.0], 0.0);
+                cr.rectangle(ox + 1.0, oy + 1.0, iw * s - 2.0, ih * s - 2.0);
+                let _ = cr.stroke();
+                return;
+            };
+            let (x0, x1) = (x0.min(x1), x0.max(x1));
+            let (y0, y1) = (y0.min(y1), y0.max(y1));
+            // Darken everything outside the selection.
+            cr.set_fill_rule(gtk::cairo::FillRule::EvenOdd);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.6);
+            cr.rectangle(ox, oy, iw * s, ih * s);
+            cr.rectangle(ox + x0 * s, oy + y0 * s, (x1 - x0) * s, (y1 - y0) * s);
+            let _ = cr.fill();
+            cr.set_source_rgb(0.92, 0.32, 0.04);
+            cr.set_line_width(2.0);
+            cr.rectangle(ox + x0 * s, oy + y0 * s, (x1 - x0) * s, (y1 - y0) * s);
+            let _ = cr.stroke();
+        });
+    }
+    {
+        // Widget coordinates → source pixel coordinates, clamped to the image.
+        let to_img = {
+            let crop_area = crop_area.clone();
+            let src_dims = src_dims.clone();
+            move |x: f64, y: f64| -> (f64, f64) {
+                let (iw, ih) = src_dims.get();
+                let (iw, ih) = (iw as f64, ih as f64);
+                let (ox, oy, s) = fit_rect(crop_area.width() as f64, crop_area.height() as f64, iw, ih);
+                if s <= 0.0 { return (0.0, 0.0); }
+                (((x - ox) / s).clamp(0.0, iw), ((y - oy) / s).clamp(0.0, ih))
+            }
+        };
+        let drag = gtk::GestureDrag::new();
+        {
+            let (to_img, crop_sel, area) = (to_img.clone(), crop_sel.clone(), crop_area.clone());
+            drag.connect_drag_begin(move |_, x, y| {
+                let (ix, iy) = to_img(x, y);
+                crop_sel.set(Some([ix, iy, ix, iy]));
+                area.queue_draw();
+            });
+        }
+        {
+            let (to_img, crop_sel, area) = (to_img.clone(), crop_sel.clone(), crop_area.clone());
+            drag.connect_drag_update(move |g, dx, dy| {
+                if let Some((sx, sy)) = g.start_point() {
+                    let (ax, ay) = to_img(sx, sy);
+                    let (bx, by) = to_img(sx + dx, sy + dy);
+                    crop_sel.set(Some([ax, ay, bx, by]));
+                    area.queue_draw();
+                }
+            });
+        }
+        {
+            let state = state.clone();
+            let crop_sel = crop_sel.clone();
+            let set_crop_mode = set_crop_mode.clone();
+            drag.connect_drag_end(move |_, _, _| {
+                if let Some([x0, y0, x1, y1]) = crop_sel.get() {
+                    let (x, y) = (x0.min(x1).round(), y0.min(y1).round());
+                    let (w, h) = ((x0 - x1).abs().round(), (y0 - y1).abs().round());
+                    if w >= 2.0 && h >= 2.0 {
+                        state.lock().unwrap().fx.crop =
+                            Some([x as u32, y as u32, w as u32, h as u32]);
+                    }
+                }
+                set_crop_mode(false);
+            });
+        }
+        crop_area.add_controller(drag);
+    }
+    {
+        let crop_mode = crop_mode.clone();
+        let set_crop_mode = set_crop_mode.clone();
+        btn_crop.connect_clicked(move |_| set_crop_mode(!crop_mode.get()));
+    }
+    let wire_geometry = |btn: &Button, f: fn(&mut FxParams)| {
+        let state = state.clone();
+        let geometry_changed = geometry_changed.clone();
+        btn.connect_clicked(move |_| {
+            f(&mut state.lock().unwrap().fx);
+            geometry_changed();
+        });
+    };
+    wire_geometry(&btn_crop_clear, |fx| fx.crop = None);
+    wire_geometry(&btn_rotate, |fx| fx.rotate = (fx.rotate + 90) % 360);
+    wire_geometry(&btn_flip_h, |fx| fx.flip_h = !fx.flip_h);
+    wire_geometry(&btn_flip_v, |fx| fx.flip_v = !fx.flip_v);
+    wire_geometry(&btn_tf_reset, |fx| {
+        fx.crop = None;
+        fx.rotate = 0;
+        fx.flip_h = false;
+        fx.flip_v = false;
+    });
 
     {
         let theme_btn_clone = theme_btn.clone();
@@ -960,6 +1212,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let lut_drop_kh      = lut_drop.clone();
         let fx_toggle_kh     = btn_fx_toggle.clone();
         let fx_reset_kh      = btn_fx_reset.clone();
+        let btn_reverse_kh   = btn_reverse.clone();
+        let btn_dup_kh       = btn_duplicate.clone();
+        let btn_crop_kh      = btn_crop.clone();
+        let btn_rotate_kh    = btn_rotate.clone();
+        let btn_flip_h_kh    = btn_flip_h.clone();
+        let btn_flip_v_kh    = btn_flip_v.clone();
+        let crop_mode_kh     = crop_mode.clone();
+        let set_crop_mode_kh = set_crop_mode.clone();
 
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -1000,10 +1260,19 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
                 // ── Colour FX ─────────────────────────────────────────
                 Key::b | Key::B if !ctrl => {
-                    let next = Lut::from_index(lut_drop_kh.selected() as usize).next();
-                    lut_drop_kh.set_selected(next.index() as u32);
+                    let cur = Lut::from_index(lut_drop_kh.selected() as usize);
+                    let shift = mods.contains(ModifierType::SHIFT_MASK);
+                    let lut = if shift { cur.prev() } else { cur.next() };
+                    lut_drop_kh.set_selected(lut.index() as u32);
                     glib::Propagation::Stop
                 }
+
+                // ── Transform ─────────────────────────────────────────
+                Key::x | Key::X if !ctrl => { btn_crop_kh.emit_clicked(); glib::Propagation::Stop }
+                Key::Escape if crop_mode_kh.get() => { set_crop_mode_kh(false); glib::Propagation::Stop }
+                Key::r | Key::R if !ctrl => { btn_rotate_kh.emit_clicked(); glib::Propagation::Stop }
+                Key::h | Key::H if !ctrl => { btn_flip_h_kh.emit_clicked(); glib::Propagation::Stop }
+                Key::u | Key::U if !ctrl => { btn_flip_v_kh.emit_clicked(); glib::Propagation::Stop }
                 Key::f | Key::F if !ctrl => { fx_toggle_kh.emit_clicked(); glib::Propagation::Stop }
                 Key::v | Key::V if !ctrl => { fx_reset_kh.emit_clicked();  glib::Propagation::Stop }
 
@@ -1014,6 +1283,8 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 Key::_4 if !ctrl => { btn_halve_kh.emit_clicked();      glib::Propagation::Stop }
                 Key::_5 if !ctrl => { btn_append_kh.emit_clicked();     glib::Propagation::Stop }
                 Key::_6 if !ctrl => { btn_reset_kh.emit_clicked();      glib::Propagation::Stop }
+                Key::_7 if !ctrl => { btn_reverse_kh.emit_clicked();    glib::Propagation::Stop }
+                Key::_8 if !ctrl => { btn_dup_kh.emit_clicked();        glib::Propagation::Stop }
 
                 // ── Theme ─────────────────────────────────────────────
                 Key::m | Key::M if !ctrl => { theme_btn_kh.emit_clicked(); glib::Propagation::Stop }
@@ -1422,23 +1693,128 @@ fn fx_slider(label: &str, min: f64, max: f64, value: f64) -> (GtkBox, Scale) {
     scale.set_width_request(160);
     // Keep arrow keys / Space routed to the window shortcuts.
     scale.set_can_focus(false);
-    bx.append(&Label::new(Some(label)));
+    let lbl = Label::new(Some(label));
+    lbl.set_width_chars(12);
+    lbl.set_xalign(0.0);
+    bx.append(&lbl);
     bx.append(&scale);
     (bx, scale)
 }
 
-/// Read a cached frame texture back as RGBA, grade it, and upload a new texture.
-fn apply_fx_texture(base: &gtk::gdk::Texture, fx: &FxParams) -> gtk::gdk::Texture {
+/// Read a cached frame texture back as RGBA, run the FX pipeline, and upload the result.
+fn apply_fx_texture(base: &gtk::gdk::Texture, fx: &FxParams, seed: u64) -> gtk::gdk::Texture {
     let mut dl = gtk::gdk::TextureDownloader::new(base);
     dl.set_format(gtk::gdk::MemoryFormat::R8g8b8a8);
     let (bytes, stride) = dl.download_bytes();
-    let (w, h) = (base.width() as usize, base.height() as usize);
-    let mut pixels = bytes.to_vec();
-    fx.compile().apply(&mut pixels, w, h, stride);
+    let (w, h) = (base.width() as u32, base.height() as u32);
+    let row = w as usize * 4;
+    let pixels: Vec<u8> = if stride == row {
+        bytes.to_vec()
+    } else {
+        bytes.chunks(stride).take(h as usize).flat_map(|r| &r[..row]).copied().collect()
+    };
+    let img = image::RgbaImage::from_raw(w, h, pixels).expect("texture size mismatch");
+    let out = fx.compile().process(img, seed);
+    let (ow, oh) = out.dimensions();
     gtk::gdk::MemoryTexture::new(
-        w as i32, h as i32,
+        ow as i32, oh as i32,
         gtk::gdk::MemoryFormat::R8g8b8a8,
-        &glib::Bytes::from_owned(pixels),
-        stride,
+        &glib::Bytes::from_owned(out.into_raw()),
+        ow as usize * 4,
     ).upcast()
+}
+
+/// Where a `iw`×`ih` image lands inside a `aw`×`ah` widget with contain-fit:
+/// returns (x offset, y offset, scale).
+fn fit_rect(aw: f64, ah: f64, iw: f64, ih: f64) -> (f64, f64, f64) {
+    if iw <= 0.0 || ih <= 0.0 { return (0.0, 0.0, 0.0); }
+    let s = (aw / iw).min(ah / ih);
+    ((aw - iw * s) / 2.0, (ah - ih * s) / 2.0, s)
+}
+
+/// One Color FX slider: label, range, default, and how it writes into FxParams.
+struct FxSliderSpec {
+    label: &'static str,
+    min: f64,
+    max: f64,
+    default: f64,
+    set: fn(&mut FxParams, f64),
+}
+
+const fn spec(label: &'static str, min: f64, max: f64, default: f64, set: fn(&mut FxParams, f64)) -> FxSliderSpec {
+    FxSliderSpec { label, min, max, default, set }
+}
+
+/// Slider groups in the Color FX panel. The untitled group joins the LUT row.
+const FX_GROUPS: &[(&str, &[FxSliderSpec])] = &[
+    ("", &[
+        spec("LUT %", 0.0, 100.0, 100.0, |p, v| p.intensity = v as f32),
+    ]),
+    ("Adjust", &[
+        spec("Brightness", -100.0, 100.0, 0.0, |p, v| p.brightness = v.round() as i32),
+        spec("Contrast",   -100.0, 100.0, 0.0, |p, v| p.contrast = v.round() as i32),
+        spec("Saturation %",  0.0, 200.0, 100.0, |p, v| p.saturation = v.round() as i32),
+        spec("Hue °",      -180.0, 180.0, 0.0, |p, v| p.hue = v.round() as i32),
+        spec("Temp",       -100.0, 100.0, 0.0, |p, v| p.temperature = v.round() as i32),
+    ]),
+    ("Channels", &[
+        spec("R", -255.0, 255.0, 0.0, |p, v| p.r = v.round() as i32),
+        spec("G", -255.0, 255.0, 0.0, |p, v| p.g = v.round() as i32),
+        spec("B", -255.0, 255.0, 0.0, |p, v| p.b = v.round() as i32),
+        spec("A %", 0.0, 100.0, 100.0, |p, v| p.alpha = v.round() as i32),
+        spec("RGB split px", 0.0, 40.0, 0.0, |p, v| p.split = v.round() as u32),
+    ]),
+    ("Stylize", &[
+        spec("Vignette", 0.0, 100.0, 0.0, |p, v| p.vignette = v.round() as i32),
+        spec("Grain",    0.0, 100.0, 0.0, |p, v| p.grain = v.round() as i32),
+        spec("Posterize", 0.0, 16.0, 0.0, |p, v| p.posterize = v.round() as u32),
+        spec("Pixelate px", 0.0, 64.0, 0.0, |p, v| p.pixelate = v.round() as u32),
+    ]),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_defaults_match_fx_defaults() {
+        let mut fx = FxParams::default();
+        for (_, specs) in FX_GROUPS {
+            for spec in specs.iter() {
+                (spec.set)(&mut fx, spec.default);
+            }
+        }
+        assert_eq!(fx, FxParams::default());
+    }
+
+    fn state(n: usize) -> PreviewState {
+        PreviewState::new((0..n).map(|i| PathBuf::from(format!("{i}"))).collect())
+    }
+
+    #[test]
+    fn reverse_flips_frames_splits_and_position() {
+        let mut st = state(5);
+        st.splits = vec![2];
+        st.current_idx = 1;
+        st.reverse();
+        let names: Vec<_> = st.current_frames.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["4", "3", "2", "1", "0"]);
+        assert_eq!(st.splits, vec![3]);
+        assert_eq!(st.current_idx, 3);
+        assert!(st.undo());
+        assert_eq!(st.current_frames[0], PathBuf::from("0"));
+    }
+
+    #[test]
+    fn duplicate_extends_hold() {
+        let mut st = state(3);
+        st.splits = vec![2];
+        st.current_idx = 1;
+        st.duplicate_current();
+        st.duplicate_current();
+        let names: Vec<_> = st.current_frames.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["0", "1", "1", "1", "2"]);
+        assert_eq!(st.current_idx, 3);
+        assert_eq!(st.splits, vec![4]);
+    }
 }
