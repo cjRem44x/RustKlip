@@ -24,6 +24,8 @@ Records any monitor or window via the XDG Screencast portal, then gives you a fu
   - Halve frame count (keeps parity from current position)
   - Append-reverse (bounce/ping-pong loop)
   - Full undo/redo (up to 50 steps)
+- 🎛️ **Color FX** — non-destructive LUT presets (Blue, Cyanotype, Teal & Orange, Warm, Mono) with intensity, per-channel R/G/B/A shifts, and an RGB split (chromatic aberration); live in the preview and baked into exports
+- ⏩ **Speed control** — slow down or speed up playback (0.1× – 8×); the speed is applied to GIF/WebP export too
 - 🔪 **Splicer** — mark split points to create named segments; navigate, delete, or export segments independently
 - 🎨 **High-quality GIF export** — two-pass ffmpeg palettegen + `sierra2_4a` dithering, per-frame exact timing
 - 🌐 **Animated WebP export** — single-pass libwebp, smaller files than GIF
@@ -99,6 +101,25 @@ The preview window shows your frames with a scrubber and segment strip across th
 | `Space` | Play / Pause |
 | `,` or `←` | Step back one frame |
 | `.` or `→` | Step forward one frame |
+| `-` or `<` | Slower (0.1× · 0.25× · 0.5× · 0.75× · **1×** · 1.25× · 1.5× · 2× · 3× · 4× · 8×) |
+| `+` / `=` or `>` | Faster |
+| `Backspace` | Reset speed to 1× |
+
+Playback runs at the GIF delay divided by the speed, so what you see is what gets exported. On export the delay is divided by the speed; if that would go below 20 ms (the fastest delay browsers honour), frames are dropped instead.
+
+#### 🎛️ Color FX
+
+Effects are non-destructive: they are applied on top of the frames in the preview and baked in on export.
+
+| Key | Control | Action |
+|-----|---------|--------|
+| `B` | LUT | Cycle LUT preset: None → Blue → Cyanotype → Teal & Orange → Warm → Mono |
+| `F` | FX On/Off | Bypass effects (before/after compare; bypassed effects are not exported) |
+| `V` | Reset FX | Reset all effect controls |
+| — | LUT % | LUT strength |
+| — | RGB split px | Horizontal red/blue channel offset (chromatic aberration) |
+| — | R / G / B | Add/subtract from each colour channel (−255 … 255) |
+| — | A % | Opacity — GIF gets on/off transparency, WebP keeps full alpha |
 
 #### 🛠️ Frame tools
 
@@ -145,6 +166,7 @@ src/
 ├── main.rs              — GTK app entry, global CSS theme, Tokio runtime setup
 ├── capture.rs           — Portal handshake, GStreamer pipeline, ffmpeg frame extraction
 ├── export.rs            — GIF (two-pass palettegen) and WebP export via ffmpeg
+├── fx.rs                — Color FX: LUT presets, RGBA shifts, RGB split
 └── ui/
     ├── mod.rs           — Module re-exports
     ├── load_window.rs   — Launcher window: record button + folder picker

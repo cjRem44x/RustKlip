@@ -1,6 +1,7 @@
+use crate::fx::{FxParams, Lut};
 use gtk::prelude::*;
 use gtk::{
-    Adjustment, Box as GtkBox, Button, FileDialog, Frame, Label, Orientation,
+    Adjustment, Box as GtkBox, Button, DropDown, FileDialog, Frame, Label, Orientation,
     Picture, ProgressBar, Scale, ScrolledWindow, SpinButton, Window,
 };
 use std::cell::{Cell, RefCell};
@@ -8,10 +9,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 type Snapshot = (Vec<PathBuf>, Vec<usize>, usize);
+type TextureCache = Rc<RefCell<HashMap<PathBuf, gtk::gdk::Texture>>>;
+
+/// Playback / export speed multipliers, slowest to fastest.
+const SPEEDS: [f64; 11] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0];
 
 struct PreviewState {
     loaded_frames: Vec<PathBuf>,
@@ -21,6 +26,12 @@ struct PreviewState {
     splits: Vec<usize>,
     history: Vec<Snapshot>,
     future: Vec<Snapshot>,
+    /// Colour effect settings (non-destructive; applied in preview and export).
+    fx: FxParams,
+    /// When false, effects are bypassed (before/after toggle).
+    fx_enabled: bool,
+    /// Playback and export speed multiplier.
+    speed: f64,
 }
 
 impl PreviewState {
@@ -33,7 +44,24 @@ impl PreviewState {
             splits: Vec::new(),
             history: Vec::new(),
             future: Vec::new(),
+            fx: FxParams::default(),
+            fx_enabled: true,
+            speed: 1.0,
         }
+    }
+
+    fn effective_fx(&self) -> FxParams {
+        if self.fx_enabled { self.fx } else { FxParams::default() }
+    }
+
+    /// Move one step through `SPEEDS`; returns the new speed.
+    fn change_speed(&mut self, dir: isize) -> f64 {
+        let cur = SPEEDS.iter()
+            .position(|&s| (s - self.speed).abs() < 1e-9)
+            .unwrap_or(4) as isize;
+        let next = (cur + dir).clamp(0, SPEEDS.len() as isize - 1) as usize;
+        self.speed = SPEEDS[next];
+        self.speed
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -197,8 +225,9 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
 
     let total = frames.len();
     let state = Arc::new(Mutex::new(PreviewState::new(frames)));
-    let texture_cache: Rc<RefCell<HashMap<PathBuf, gtk::gdk::Texture>>> =
-        Rc::new(RefCell::new(HashMap::new()));
+    let texture_cache: TextureCache = Rc::new(RefCell::new(HashMap::new()));
+    // Frames with the current colour FX applied; cleared whenever FX settings change.
+    let fx_cache: TextureCache = Rc::new(RefCell::new(HashMap::new()));
 
     let window = Window::builder()
         .title("Preview")
@@ -247,14 +276,15 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let frame_label = frame_label.clone();
         let scrubber_updating = scrubber_updating.clone();
         let texture_cache = texture_cache.clone();
+        let fx_cache = fx_cache.clone();
         let seg_strip = seg_strip.clone();
         move || {
-            let (n, idx, path) = {
+            let (n, idx, path, fx) = {
                 let st = state.lock().unwrap();
                 let n = st.current_frames.len();
                 let idx = st.current_idx;
                 let path = st.current_frames.get(idx).cloned();
-                (n, idx, path)
+                (n, idx, path, st.effective_fx())
             };
             scrubber_updating.set(true);
             scrubber_adj.set_upper(n as f64 + 1.0);
@@ -263,11 +293,23 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             frame_label.set_text(&format!("{} / {n}", idx + 1));
             if let Some(ref path) = path {
                 let cache = texture_cache.borrow();
-                if let Some(tex) = cache.get(path) {
-                    picture.set_paintable(Some(tex.upcast_ref::<gtk::gdk::Paintable>()));
-                } else {
-                    picture.set_filename(Some(path));
-                }
+                let base = cache.get(path);
+                let tex = match base {
+                    Some(base) if !fx.is_identity() => {
+                        let mut fxc = fx_cache.borrow_mut();
+                        fxc.entry(path.clone())
+                            .or_insert_with(|| apply_fx_texture(base, &fx))
+                            .clone()
+                    }
+                    Some(base) => base.clone(),
+                    None => {
+                        // Not decoded yet; FX shows once the preload reaches this frame.
+                        picture.set_filename(Some(path));
+                        seg_strip.queue_draw();
+                        return;
+                    }
+                };
+                picture.set_paintable(Some(tex.upcast_ref::<gtk::gdk::Paintable>()));
             }
             seg_strip.queue_draw();
         }
@@ -278,9 +320,9 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let meta_label = meta_label.clone();
         let fps = recording_fps.max(1);
         move || {
-            let (frames, n_splits) = {
+            let (frames, n_splits, speed) = {
                 let st = state.lock().unwrap();
-                (st.current_frames.clone(), st.splits.len())
+                (st.current_frames.clone(), st.splits.len(), st.speed)
             };
             let n = frames.len();
             let meta_label = meta_label.clone();
@@ -295,7 +337,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                     (size, dims)
                 }).await.unwrap_or((0, None));
 
-                let dur = n as f64 / fps as f64;
+                let dur = n as f64 / fps as f64 / speed;
                 let n_segs = n_splits + 1;
 
                 let dim_part = dims
@@ -306,9 +348,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                 } else {
                     String::new()
                 };
+                let speed_part = if (speed - 1.0).abs() > 1e-9 {
+                    format!(" ({})", speed_text(speed))
+                } else {
+                    String::new()
+                };
 
                 meta_label.set_text(&format!(
-                    "{n} frames{dim_part}  •  {dur:.2}s @ {fps}fps  •  {} src{}",
+                    "{n} frames{dim_part}  •  {dur:.2}s @ {fps}fps{speed_part}  •  {} src{}",
                     human_size(size),
                     seg_part,
                 ));
@@ -389,10 +436,25 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         b.set_can_focus(false);
     }
 
+    let btn_slower = Button::with_label("« [-]");
+    let btn_faster = Button::with_label("[+] »");
+    let speed_label = Label::new(Some("1×"));
+    speed_label.set_width_chars(5);
+    btn_slower.set_tooltip_text(Some("Slower (also - or <)"));
+    btn_faster.set_tooltip_text(Some("Faster (also + or >)"));
+    speed_label.set_tooltip_text(Some("Playback & export speed — Backspace resets to 1×"));
+    for b in [&btn_slower, &btn_faster] {
+        b.set_can_focus(false);
+    }
+
     playback_box.append(&btn_prev);
     playback_box.append(&btn_play);
     playback_box.append(&btn_next);
     playback_box.append(&frame_label);
+    playback_box.append(&Label::new(Some("  Speed")));
+    playback_box.append(&btn_slower);
+    playback_box.append(&speed_label);
+    playback_box.append(&btn_faster);
 
     // --- Frame tools ---
     let tools_frame = Frame::new(None);
@@ -450,6 +512,44 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     splice_hbox.append(&seg_label);
     splicer_frame.set_child(Some(&splice_hbox));
 
+    // --- Colour FX ---
+    let fx_frame = Frame::builder().label("Color FX").build();
+    let fx_vbox = GtkBox::new(Orientation::Vertical, 2);
+    fx_vbox.set_margin_top(4); fx_vbox.set_margin_bottom(4);
+    fx_vbox.set_margin_start(8); fx_vbox.set_margin_end(8);
+
+    let fx_row1 = GtkBox::new(Orientation::Horizontal, 4);
+    let lut_names: Vec<&str> = Lut::ALL.iter().map(|l| l.name()).collect();
+    let lut_drop = DropDown::from_strings(&lut_names);
+    lut_drop.set_can_focus(false);
+    lut_drop.set_tooltip_text(Some("Color LUT [B] cycles"));
+    let (intensity_box, intensity_scale) = fx_slider("LUT %", 0.0, 100.0, 100.0);
+    let (split_box, split_scale) = fx_slider("RGB split px", 0.0, 40.0, 0.0);
+    let btn_fx_toggle = Button::with_label("FX On [F]");
+    let btn_fx_reset = Button::with_label("Reset FX [V]");
+    for b in [&btn_fx_toggle, &btn_fx_reset] {
+        b.set_can_focus(false);
+    }
+    fx_row1.append(&Label::new(Some("LUT [B]")));
+    fx_row1.append(&lut_drop);
+    fx_row1.append(&intensity_box);
+    fx_row1.append(&split_box);
+    fx_row1.append(&btn_fx_toggle);
+    fx_row1.append(&btn_fx_reset);
+
+    let fx_row2 = GtkBox::new(Orientation::Horizontal, 4);
+    let (r_box, r_scale) = fx_slider("R", -255.0, 255.0, 0.0);
+    let (g_box, g_scale) = fx_slider("G", -255.0, 255.0, 0.0);
+    let (b_box, b_scale) = fx_slider("B", -255.0, 255.0, 0.0);
+    let (a_box, a_scale) = fx_slider("A %", 0.0, 100.0, 100.0);
+    for bx in [&r_box, &g_box, &b_box, &a_box] {
+        fx_row2.append(bx);
+    }
+
+    fx_vbox.append(&fx_row1);
+    fx_vbox.append(&fx_row2);
+    fx_frame.set_child(Some(&fx_vbox));
+
     // --- Delay Unit ---
     let delay_unit_frame = Frame::builder().label("Delay Unit").build();
     let delay_unit_hbox = GtkBox::new(Orientation::Horizontal, 4);
@@ -499,6 +599,7 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     root.append(&playback_box);
     root.append(&tools_frame);
     root.append(&splicer_frame);
+    root.append(&fx_frame);
     root.append(&delay_unit_frame);
     root.append(&gif_section);
     root.append(&webp_section);
@@ -544,11 +645,13 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
-    // Play / Pause — loops back to frame 0 on last frame
+    // Play / Pause — loops back to frame 0 on last frame.
+    // Frame interval = GIF delay / speed, so playback previews the exported timing.
+    // A fast tick accumulates elapsed time and skips frames when speed outruns it.
     {
         let state = state.clone();
         let show_frame = show_frame.clone();
-        let btn_play = btn_play.clone();
+        let gif_delay = gif_delay_spin.clone();
         btn_play.connect_clicked(move |btn| {
             let already_playing = {
                 let mut st = state.lock().unwrap();
@@ -561,7 +664,13 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
             let state = state.clone();
             let show_frame = show_frame.clone();
             let btn_t = btn.clone();
-            glib::timeout_add_local(Duration::from_millis(33), move || {
+            let gif_delay = gif_delay.clone();
+            let mut last = Instant::now();
+            let mut acc = 0.0f64;
+            glib::timeout_add_local(Duration::from_millis(5), move || {
+                let now = Instant::now();
+                acc += now.duration_since(last).as_secs_f64() * 1000.0;
+                last = now;
                 {
                     let mut st = state.lock().unwrap();
                     if !st.playing {
@@ -574,8 +683,14 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                         btn_t.set_label("▶ Play [Space]");
                         return glib::ControlFlow::Break;
                     }
+                    let interval = gif_delay.value().max(1.0) / st.speed;
+                    if acc < interval {
+                        return glib::ControlFlow::Continue;
+                    }
+                    let steps = (acc / interval) as usize;
+                    acc -= steps as f64 * interval;
                     // loop back to 0 on last frame
-                    st.current_idx = (st.current_idx + 1) % n;
+                    st.current_idx = (st.current_idx + steps) % n;
                 }
                 show_frame();
                 glib::ControlFlow::Continue
@@ -685,6 +800,103 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         });
     }
 
+    // Speed
+    let change_speed = {
+        let state = state.clone();
+        let speed_label = speed_label.clone();
+        let refresh_meta = refresh_meta.clone();
+        move |dir: isize| {
+            let speed = {
+                let mut st = state.lock().unwrap();
+                if dir == 0 { st.speed = 1.0; st.speed } else { st.change_speed(dir) }
+            };
+            speed_label.set_text(&speed_text(speed));
+            refresh_meta();
+        }
+    };
+    {
+        let cs = change_speed.clone();
+        btn_slower.connect_clicked(move |_| cs(-1));
+        let cs = change_speed.clone();
+        btn_faster.connect_clicked(move |_| cs(1));
+    }
+
+    // Colour FX: every control writes the full parameter set back into state.
+    let fx_syncing = Rc::new(Cell::new(false));
+    let apply_fx_controls = {
+        let state = state.clone();
+        let fx_cache = fx_cache.clone();
+        let show_frame = show_frame.clone();
+        let fx_syncing = fx_syncing.clone();
+        let lut_drop = lut_drop.clone();
+        let (intensity_scale, split_scale) = (intensity_scale.clone(), split_scale.clone());
+        let (r_scale, g_scale, b_scale, a_scale) =
+            (r_scale.clone(), g_scale.clone(), b_scale.clone(), a_scale.clone());
+        move || {
+            if fx_syncing.get() { return; }
+            let fx = FxParams {
+                lut: Lut::from_index(lut_drop.selected() as usize),
+                intensity: intensity_scale.value() as f32,
+                r: r_scale.value().round() as i32,
+                g: g_scale.value().round() as i32,
+                b: b_scale.value().round() as i32,
+                alpha: a_scale.value().round() as i32,
+                split: split_scale.value().round() as u32,
+            };
+            {
+                let mut st = state.lock().unwrap();
+                if st.fx == fx { return; }
+                st.fx = fx;
+            }
+            fx_cache.borrow_mut().clear();
+            show_frame();
+        }
+    };
+    {
+        let f = apply_fx_controls.clone();
+        lut_drop.connect_selected_notify(move |_| f());
+        for scale in [&intensity_scale, &split_scale, &r_scale, &g_scale, &b_scale, &a_scale] {
+            let f = apply_fx_controls.clone();
+            scale.connect_value_changed(move |_| f());
+        }
+    }
+    {
+        let state = state.clone();
+        let fx_cache = fx_cache.clone();
+        let show_frame = show_frame.clone();
+        btn_fx_toggle.connect_clicked(move |btn| {
+            let on = {
+                let mut st = state.lock().unwrap();
+                st.fx_enabled = !st.fx_enabled;
+                st.fx_enabled
+            };
+            btn.set_label(if on { "FX On [F]" } else { "FX Off [F]" });
+            fx_cache.borrow_mut().clear();
+            show_frame();
+        });
+    }
+    {
+        let apply = apply_fx_controls.clone();
+        let fx_syncing = fx_syncing.clone();
+        let lut_drop = lut_drop.clone();
+        let (intensity_scale, split_scale) = (intensity_scale.clone(), split_scale.clone());
+        let (r_scale, g_scale, b_scale, a_scale) =
+            (r_scale.clone(), g_scale.clone(), b_scale.clone(), a_scale.clone());
+        btn_fx_reset.connect_clicked(move |_| {
+            let d = FxParams::default();
+            fx_syncing.set(true);
+            lut_drop.set_selected(d.lut.index() as u32);
+            intensity_scale.set_value(d.intensity as f64);
+            split_scale.set_value(d.split as f64);
+            r_scale.set_value(d.r as f64);
+            g_scale.set_value(d.g as f64);
+            b_scale.set_value(d.b as f64);
+            a_scale.set_value(d.alpha as f64);
+            fx_syncing.set(false);
+            apply();
+        });
+    }
+
     {
         let theme_btn_clone = theme_btn.clone();
         theme_btn.connect_clicked(move |_| {
@@ -720,6 +932,10 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
         let webp_delay_kh    = webp_delay_spin.clone();
         let delay_unit_kh    = delay_unit_spin.clone();
         let theme_btn_kh     = theme_btn.clone();
+        let change_speed_kh  = change_speed.clone();
+        let lut_drop_kh      = lut_drop.clone();
+        let fx_toggle_kh     = btn_fx_toggle.clone();
+        let fx_reset_kh      = btn_fx_reset.clone();
 
         let key_ctrl = gtk::EventControllerKey::new();
         key_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -743,6 +959,29 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
                     show_frame();
                     glib::Propagation::Stop
                 }
+
+                // ── Speed  (- / +, < / >, Backspace = 1×) ─────────────
+                Key::minus | Key::KP_Subtract | Key::less if !ctrl => {
+                    change_speed_kh(-1);
+                    glib::Propagation::Stop
+                }
+                Key::equal | Key::plus | Key::KP_Add | Key::greater if !ctrl => {
+                    change_speed_kh(1);
+                    glib::Propagation::Stop
+                }
+                Key::BackSpace if !ctrl => {
+                    change_speed_kh(0);
+                    glib::Propagation::Stop
+                }
+
+                // ── Colour FX ─────────────────────────────────────────
+                Key::b | Key::B if !ctrl => {
+                    let next = Lut::from_index(lut_drop_kh.selected() as usize).next();
+                    lut_drop_kh.set_selected(next.index() as u32);
+                    glib::Propagation::Stop
+                }
+                Key::f | Key::F if !ctrl => { fx_toggle_kh.emit_clicked(); glib::Propagation::Stop }
+                Key::v | Key::V if !ctrl => { fx_reset_kh.emit_clicked();  glib::Propagation::Stop }
 
                 // ── Frame tools ───────────────────────────────────────
                 Key::_1 if !ctrl => { btn_trim_left_kh.emit_clicked();  glib::Propagation::Stop }
@@ -849,10 +1088,12 @@ pub fn open(dir: PathBuf, _keep_alive: Arc<TempDir>, recording_fps: u32) {
     let keep_cell = Rc::new(RefCell::new(Some(_keep_alive)));
     {
         let texture_cache = texture_cache.clone();
+        let fx_cache = fx_cache.clone();
         let state = state.clone();
         window.connect_close_request(move |_win| {
             keep_cell.borrow_mut().take();
             texture_cache.borrow_mut().clear();
+            fx_cache.borrow_mut().clear();
             let mut st = state.lock().unwrap();
             st.current_frames.clear();
             st.loaded_frames.clear();
@@ -923,7 +1164,7 @@ fn build_gif_export(
     let width_spin_c = width_spin.clone();
     let fps_cap_spin_c = fps_cap_spin.clone();
     save_btn.connect_clicked(move |btn| {
-        let frames = current_frames(&state);
+        let (frames, speed, fx) = export_inputs(&state);
         let delay_ms = delay_spin_c.value() as u32;
         let max_width = width_spin_c.value() as u32;
         let fps_cap = fps_cap_spin_c.value() as u32;
@@ -953,7 +1194,7 @@ fn build_gif_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, step_enc)
+                            crate::export::make_gif(&frames, &path, delay_ms, max_width, fps_cap, speed, fx, step_enc)
                         }).await;
                         done.set(true);
                         match res {
@@ -1023,7 +1264,7 @@ fn build_webp_export(
     let delay_spin_c = delay_spin.clone();
     let width_spin_c = width_spin.clone();
     save_btn.connect_clicked(move |btn| {
-        let frames = current_frames(&state);
+        let (frames, speed, fx) = export_inputs(&state);
         let delay_ms = delay_spin_c.value() as u32;
         let max_width = width_spin_c.value() as u32;
         let btn = btn.clone();
@@ -1047,7 +1288,7 @@ fn build_webp_export(
                     let step_enc = step.clone();
                     glib::spawn_future_local(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            crate::export::make_webp(&frames, &path, delay_ms, max_width, step_enc)
+                            crate::export::make_webp(&frames, &path, delay_ms, max_width, speed, fx, step_enc)
                         }).await;
                         done.set(true);
                         match res {
@@ -1118,6 +1359,49 @@ fn wire_tool_btn<F, R, M>(
     });
 }
 
-fn current_frames(state: &Arc<Mutex<PreviewState>>) -> Vec<PathBuf> {
-    state.lock().unwrap().current_frames.clone()
+/// Frames, speed and effective colour FX to hand to an export job.
+fn export_inputs(state: &Arc<Mutex<PreviewState>>) -> (Vec<PathBuf>, f64, FxParams) {
+    let st = state.lock().unwrap();
+    (st.current_frames.clone(), st.speed, st.effective_fx())
+}
+
+fn speed_text(speed: f64) -> String {
+    let s = format!("{speed:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}×")
+}
+
+/// Labelled horizontal slider for the Color FX panel.
+fn fx_slider(label: &str, min: f64, max: f64, value: f64) -> (GtkBox, Scale) {
+    let bx = GtkBox::new(Orientation::Horizontal, 6);
+    bx.set_hexpand(true);
+    bx.set_margin_start(6);
+    let scale = Scale::with_range(Orientation::Horizontal, min, max, 1.0);
+    scale.set_value(value);
+    scale.set_digits(0);
+    scale.set_draw_value(true);
+    scale.set_value_pos(gtk::PositionType::Right);
+    scale.set_hexpand(true);
+    scale.set_width_request(90);
+    // Keep arrow keys / Space routed to the window shortcuts.
+    scale.set_can_focus(false);
+    bx.append(&Label::new(Some(label)));
+    bx.append(&scale);
+    (bx, scale)
+}
+
+/// Read a cached frame texture back as RGBA, grade it, and upload a new texture.
+fn apply_fx_texture(base: &gtk::gdk::Texture, fx: &FxParams) -> gtk::gdk::Texture {
+    let mut dl = gtk::gdk::TextureDownloader::new(base);
+    dl.set_format(gtk::gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = dl.download_bytes();
+    let (w, h) = (base.width() as usize, base.height() as usize);
+    let mut pixels = bytes.to_vec();
+    fx.compile().apply(&mut pixels, w, h, stride);
+    gtk::gdk::MemoryTexture::new(
+        w as i32, h as i32,
+        gtk::gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(pixels),
+        stride,
+    ).upcast()
 }

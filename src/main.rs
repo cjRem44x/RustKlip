@@ -1,5 +1,6 @@
 mod capture;
 mod export;
+mod fx;
 mod ui;
 
 use gtk::prelude::*;
